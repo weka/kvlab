@@ -312,6 +312,7 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		DumpGarbageDir:                c.DumpGarbageDir,
 		ReproRepeat:                   c.ReproRepeat,
 		ReproMax:                      c.ReproMax,
+		ReproCapture:                  c.ReproCapture,
 		ReproNoTokenIDs:               !flagOn(c.ReproTokenIDs),
 		DumpMissDir:                   c.DumpMissDir,
 		DumpMissSubstitutedOnly:       c.DumpMissSubstitutedOnly,

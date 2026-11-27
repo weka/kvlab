@@ -15,11 +15,19 @@ under `--verify`), `--dump-dir` or `--dump-miss-dir`. Without a dump it does
 nothing. It covers router replay and keeps:
 
 - **every CROSS_CONTAMINATION hit**, at the moment it happens;
-- **every dead instance**, using the two shapes the verify summary already
-  counts. For back-to-back garbage, both corrupt responses are kept, plus later
-  consecutive ones. For a presence miss with no correct recite to the end of
-  the session ("never recovering a miss"), the first and last responses of
-  that tail are kept.
+- with `--repro-capture=garbage` (the default), **every garbage-flagged
+  response**, at the moment it happens, whether or not its instance recovers
+  afterwards. One U+FFFD anywhere in the response is enough:
+  `classifyGarbage` counts U+FFFD runes, and a response is garbage when its
+  U+FFFD, NUL or C0-control count is above zero. A lone U+FFFD at character 0
+  followed by normal text gets the `mid_response` verdict; a response that is
+  nothing but U+FFFD gets `tail_babble`;
+- **every dead instance**, in either mode, using the two shapes the verify
+  summary already counts. For back-to-back garbage, both corrupt responses are
+  kept, plus later consecutive ones. For a presence miss with no correct recite
+  to the end of the session ("never recovering a miss"), the first and last
+  responses of that tail are kept. `--repro-capture=dead` keeps only these, plus
+  contamination.
 
 Each kept request is written to `<dump dir>/repro/s<series>-<instance>-t<turn>/`:
 
@@ -31,13 +39,18 @@ Each kept request is written to `<dump dir>/repro/s<series>-<instance>-t<turn>/`
 | `meta.json` | series, session, instance, turn, `x_request_id`, reason, method, URL, path and non-secret headers, `backend_url`, timestamps, TTFT, status, the classifier signature and verdict, the reference markers, usage (prompt, cached, output tokens, vLLM KV details), and the first 3 content deltas with their raw event line and text bytes in hex |
 
 `backend_url` is the upstream the kvlab router reports in `X-Kvlab-Backend`. It
-is empty when the request went straight to a server.
+is empty when the request went straight to a server. When the run ends,
+`meta.json` gains `recovered` and `later_classified_turns`. `recovered` is true
+when a clean, garbage-checked response of the same instance came later;
+`recovered=false` with `later_classified_turns` 0 means the instance had no
+later response.
 
 A candidate is a garbage or missed response that may yet belong to a dead
 instance. Candidates are spooled to a private temporary directory and deleted
-as soon as their instance recovers, so a run with only transient faults leaves
-no `repro/`. At most `--repro-max` (20) requests are kept per run, and at most
-3 per instance (contamination is exempt from the per-instance limit).
+as soon as their instance recovers. In dead mode, a run with only transient
+faults leaves no `repro/`. At most `--repro-max` (50) requests are kept per run,
+and at most 3 per instance (contamination is exempt from the per-instance
+limit).
 
 ## Auto-repro
 
@@ -64,7 +77,8 @@ entry's result and `repro/summary.json` the run's. The summary prints:
 
 ```
  Dead-series repro  : 3 captured, 3 reproducible (same signature >=1/3), 0 clean on all 3, cross-contamination 0
-   s001-i1-t001  garbage_run  garbage  same=3 clean=0 differs=0 err=0  cached 1200/1500 1200/1500 1200/1500
+                      0 of the 3 recovered later in the run
+   s001-i1-t001  garbage      garbage  died  same=3 clean=0 differs=0 err=0  cached 1200/1500 1200/1500 1200/1500
    ...
    summary          : <dump dir>/repro/summary.json
 ```

@@ -102,7 +102,7 @@ Covered in the README ([Verify mode](../README.md#verify-mode-and-performance-mo
 `--dump-garbage-dir`, `--dump-miss-dir`, `--dump-miss-substituted-only`.
 `--verify` is router-replay only. Helm: `verify.enabled`, `verify.forceEos`,
 `verify.continueOnContamination`.
-Dead-series capture and repro: `--repro-repeat` (3), `--repro-max` (20),
+Dead-series capture and repro: `--repro-capture` (garbage), `--repro-repeat` (3), `--repro-max` (50),
 `--repro-token-ids` (true); see [repro.md](repro.md).
 
 ### Run control and output

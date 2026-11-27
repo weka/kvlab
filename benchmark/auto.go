@@ -269,8 +269,12 @@ type AutoBenchmarkConfig struct {
 	// backend that served it (repro.go, repro_resend.go); 0 keeps the
 	// requests without resending them.
 	ReproRepeat int
-	// ReproMax (--repro-max) caps the requests kept (default 20).
+	// ReproMax (--repro-max) caps the requests kept (default 50).
 	ReproMax int
+	// ReproCapture (--repro-capture): "garbage" (default) keeps every
+	// garbage-flagged response, "dead" only dead instances'; contamination
+	// is kept either way.
+	ReproCapture string
 	// ReproNoTokenIDs (--repro-token-ids=false) stops the auto-repro asking
 	// OpenAI-compatible servers for per-token logprobs and token ids.
 	ReproNoTokenIDs bool
@@ -2395,7 +2399,7 @@ func runSingleModelBenchmark(
 	// garbage exchanges it builds on) and covers the router-replay poster,
 	// the one path that carries the bytes and the instance history.
 	if cfg.RouterReplayFile != "" {
-		st.repro = newReproCapture(cfg.dumper, cfg.Model, cfg.ReproMax)
+		st.repro = newReproCapture(cfg.dumper, cfg.Model, cfg.ReproMax, cfg.ReproCapture)
 	}
 	if sampler := startVLLMMetricsSampler(benchCtx, cfg.Model, cfg.VLLMMetricsURLs, st.datasetTracker, rdw); sampler != nil {
 		// stop() is deferred after rdw's close, so it runs first (LIFO) and

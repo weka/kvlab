@@ -46,6 +46,7 @@ type reproCapture struct {
 	dumper   *requestDumper
 	model    string
 	max      int // promoted entries the run keeps at most
+	mode     string
 	mu       sync.Mutex
 	closed   bool
 	spoolDir string
@@ -69,16 +70,32 @@ const reproMaxPerInstance = 3
 // defaultReproMax is the run's cap. Each entry is resent K times after the
 // run on prompts of up to a few hundred thousand tokens, one at a time, so
 // this bounds the auto-repro's wall time as much as the disk.
-const defaultReproMax = 20
+const defaultReproMax = 50
 
-func newReproCapture(d *requestDumper, model string, max int) *reproCapture {
+// What the capture keeps beyond contamination (--repro-capture).
+const (
+	// reproCaptureGarbage keeps every garbage-flagged response as it
+	// happens, whether or not its instance later recovers, plus the dead
+	// instances' misses. A single corrupt response followed by clean turns
+	// (a lone U+FFFD at the first token, say) is exactly the fault a resend
+	// on the same warm cache can place, and the dead-only rule never keeps
+	// it.
+	reproCaptureGarbage = "garbage"
+	// reproCaptureDead keeps only dead instances' responses.
+	reproCaptureDead = "dead"
+)
+
+func newReproCapture(d *requestDumper, model string, max int, mode string) *reproCapture {
 	if d == nil {
 		return nil
 	}
 	if max <= 0 {
 		max = defaultReproMax
 	}
-	return &reproCapture{dumper: d, model: model, max: max, byDispatch: map[string]*reproInstance{}}
+	if mode == "" {
+		mode = reproCaptureGarbage
+	}
+	return &reproCapture{dumper: d, model: model, max: max, mode: mode, byDispatch: map[string]*reproInstance{}}
 }
 
 // reproInstance is one dispatch's (series|session:instance) running state,
@@ -90,6 +107,10 @@ type reproInstance struct {
 
 	misses, missTail    int
 	tailFirst, tailLast *reproPending
+
+	// open are this instance's kept entries no clean response has followed
+	// yet; the next one marks them recovered.
+	open []*reproEntry
 }
 
 // reproPending is one spooled exchange.
@@ -107,6 +128,10 @@ type reproPending struct {
 type reproEntry struct {
 	Dir  string
 	Meta reproMeta
+	// recovered: a clean classified response of the same instance followed
+	// this one; laterTurns counts the classified responses that followed.
+	recovered  bool
+	laterTurns int
 	// apiKey is the poster's credential, held for the auto-repro and never
 	// written.
 	apiKey string
@@ -132,9 +157,15 @@ type reproMeta struct {
 	Instance   string `json:"instance"`
 	Turn       int    `json:"turn"`
 	XRequestID string `json:"x_request_id"`
-	// Reason is why the entry was kept: cross_contamination, garbage_run or
+	// Reason is why the entry was kept: cross_contamination, garbage (a
+	// garbage-flagged response, --repro-capture=garbage), garbage_run or
 	// never_recovered.
 	Reason string `json:"reason"`
+	// Recovered, filled in when the run ends: whether a clean classified
+	// response of the same instance came after this one. false with
+	// LaterTurns 0 means the instance had no later response at all.
+	Recovered  *bool `json:"recovered,omitempty"`
+	LaterTurns int   `json:"later_classified_turns"`
 
 	Method  string            `json:"method"`
 	URL     string            `json:"url"`
@@ -362,6 +393,15 @@ func (c *reproCapture) observe(m *RequestMetrics, asked, missed bool) {
 		return pend
 	}
 
+	if m.GarbageChecked {
+		for _, e := range s.open {
+			e.laterTurns++
+			e.recovered = e.recovered || !m.ResponseGarbage
+		}
+		if !m.ResponseGarbage {
+			s.open = nil
+		}
+	}
 	if len(m.LeakedUUIDs) > 0 {
 		c.promote(spool(), "cross_contamination", true)
 	}
@@ -371,6 +411,8 @@ func (c *reproCapture) observe(m *RequestMetrics, asked, missed bool) {
 				c.promote(s.prevGarbageEntry, "garbage_run", false)
 				s.prevGarbageEntry = nil
 				c.promote(spool(), "garbage_run", false)
+			} else if c.mode == reproCaptureGarbage {
+				c.promote(spool(), "garbage", false)
 			} else if p := spool(); p != nil {
 				p.garbageRole = true
 				s.prevGarbageEntry = p
@@ -496,7 +538,9 @@ func (c *reproCapture) promote(p *reproPending, reason string, contamination boo
 	if contamination {
 		c.contamination++
 	}
-	c.captured = append(c.captured, &reproEntry{Dir: dst, Meta: p.meta, apiKey: p.apiKey})
+	e := &reproEntry{Dir: dst, Meta: p.meta, apiKey: p.apiKey}
+	c.captured = append(c.captured, e)
+	p.inst.open = append(p.inst.open, e)
 	fmt.Fprintf(os.Stderr, "[repro] kept %s (%s, %s) in %s\n", base, reason, p.meta.Signature.Kind, dst)
 }
 
@@ -545,6 +589,13 @@ func (c *reproCapture) finalize() []*reproEntry {
 	}
 	if c.spoolDir != "" {
 		_ = os.RemoveAll(c.spoolDir)
+	}
+	for _, e := range c.captured {
+		rec := e.recovered
+		e.Meta.Recovered, e.Meta.LaterTurns = &rec, e.laterTurns
+		if b, err := json.MarshalIndent(e.Meta, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(e.Dir, "meta.json"), append(b, '\n'), 0o644)
+		}
 	}
 	return c.captured
 }

@@ -83,7 +83,7 @@ type reproRig struct {
 	dir string
 }
 
-func newReproRig(t *testing.T, url string, dump bool) *reproRig {
+func newReproRig(t *testing.T, url string, dump bool, mode string) *reproRig {
 	t.Helper()
 	p := newContamTestPoster(t, url, newUUIDRegistry(), true)
 	st := &autoState{stream: newCompletionStream(200)}
@@ -94,7 +94,7 @@ func newReproRig(t *testing.T, url string, dump bool) *reproRig {
 			t.Fatal(err)
 		}
 		p.dumper = d
-		st.repro = newReproCapture(d, "m", 0)
+		st.repro = newReproCapture(d, "m", 0, mode)
 	}
 	return &reproRig{p: p, st: st, dir: dir}
 }
@@ -146,13 +146,14 @@ func readReproMeta(t *testing.T, dir string) reproMeta {
 	return m
 }
 
-// Two corrupt responses in a row make the instance dead: both are kept, with
+// In dead mode, two corrupt responses in a row make the instance dead: both
+// are kept, with
 // the exact bytes sent, the router-reported backend, the bad stream, and the
 // first delta's raw bytes.
 func TestReproCaptureKeepsBackToBackGarbage(t *testing.T) {
 	srv := newReproServer(t, true)
 	srv.backend = "http://10.0.0.7:8000/v1/chat/completions"
-	rig := newReproRig(t, srv.ts.URL, true)
+	rig := newReproRig(t, srv.ts.URL, true, "dead")
 	rig.turn(t, 1)
 	if got := reproEntries(t, rig.dir); len(got) != 0 {
 		t.Fatalf("one garbage response is not a dead series yet; kept %v", got)
@@ -194,11 +195,11 @@ func TestReproCaptureKeepsBackToBackGarbage(t *testing.T) {
 	}
 }
 
-// Garbage that a clean response follows is not a dead series: nothing is
-// kept, and the spool is gone.
+// In dead mode, garbage that a clean response follows is not a dead series:
+// nothing is kept, and the spool is gone.
 func TestReproCaptureReleasesRecoveredGarbage(t *testing.T) {
 	srv := newReproServer(t, true)
-	rig := newReproRig(t, srv.ts.URL, true)
+	rig := newReproRig(t, srv.ts.URL, true, "dead")
 	for turn, bad := range []bool{true, false, true, false} {
 		srv.garbage.Store(bad)
 		rig.turn(t, turn+1)
@@ -217,11 +218,11 @@ func TestReproCaptureReleasesRecoveredGarbage(t *testing.T) {
 
 // Without a dump there is no capture: nothing is built, kept or written.
 func TestReproCaptureOffWithoutDump(t *testing.T) {
-	if c := newReproCapture(nil, "m", 0); c != nil {
+	if c := newReproCapture(nil, "m", 0, ""); c != nil {
 		t.Fatal("capture built without a dump")
 	}
 	srv := newReproServer(t, true)
-	rig := newReproRig(t, srv.ts.URL, false)
+	rig := newReproRig(t, srv.ts.URL, false, "")
 	for turn := 1; turn <= 3; turn++ {
 		if m := rig.turn(t, turn); m.repro != nil {
 			t.Fatal("exchange assembled with the capture off")
@@ -252,7 +253,7 @@ func synthetic(turn int, garbage, missed bool, leaked ...string) (*RequestMetric
 func TestReproCaptureNeverRecovered(t *testing.T) {
 	dir := t.TempDir()
 	d, _ := newRequestDumper(dumpGarbage, dir, 0)
-	c := newReproCapture(d, "m", 0)
+	c := newReproCapture(d, "m", 0, "")
 	for turn := 1; turn <= 4; turn++ {
 		c.observe(synthetic(turn, false, true))
 	}
@@ -266,7 +267,7 @@ func TestReproCaptureNeverRecovered(t *testing.T) {
 		}
 	}
 
-	c = newReproCapture(d, "m2", 0)
+	c = newReproCapture(d, "m2", 0, "")
 	c.observe(synthetic(1, false, true))
 	c.observe(synthetic(2, false, false))
 	c.observe(synthetic(3, false, true))
@@ -280,7 +281,7 @@ func TestReproCaptureNeverRecovered(t *testing.T) {
 func TestReproCaptureContaminationAlwaysKept(t *testing.T) {
 	dir := t.TempDir()
 	d, _ := newRequestDumper(dumpGarbage, dir, 0)
-	c := newReproCapture(d, "m", 0)
+	c := newReproCapture(d, "m", 0, "")
 	for turn := 1; turn <= reproMaxPerInstance+2; turn++ {
 		c.observe(synthetic(turn, false, false, "0b7c2c4e-aaaa-bbbb-cccc-000000000001(series=2)"))
 	}
@@ -303,7 +304,7 @@ func TestAutoReproAgainstFakeServer(t *testing.T) {
 	backend := newReproServer(t, true)
 	router := newReproServer(t, true)
 	router.backend = backend.ts.URL + "/v1/chat/completions"
-	rig := newReproRig(t, router.ts.URL, true)
+	rig := newReproRig(t, router.ts.URL, true, "")
 	rig.turn(t, 1)
 	rig.turn(t, 2)
 	entries := rig.st.repro.finalize()
@@ -360,7 +361,7 @@ func TestAutoReproAgainstFakeServer(t *testing.T) {
 // all); --salt makes every attempt's prompt unique from its first token.
 func TestDebugResendWithAndWithoutSalt(t *testing.T) {
 	srv := newReproServer(t, true)
-	rig := newReproRig(t, srv.ts.URL, true)
+	rig := newReproRig(t, srv.ts.URL, true, "")
 	rig.turn(t, 1)
 	rig.turn(t, 2)
 	entries := rig.st.repro.finalize()
@@ -537,4 +538,66 @@ func captureStdout(t *testing.T, fn func()) string {
 	w.Close()
 	os.Stdout = old
 	return <-done
+}
+
+// In garbage mode (the default) a single corrupt response that the next turn
+// recovers from is kept, and its meta says it recovered; dead mode releases
+// the same sequence. This is the GLM-5.3-Flash shape: one lone U+FFFD at
+// the first token, the session fine afterwards.
+func TestReproCaptureGarbageModeKeepsRecoveredGarbage(t *testing.T) {
+	for _, mode := range []string{"", reproCaptureDead} {
+		srv := newReproServer(t, true)
+		rig := newReproRig(t, srv.ts.URL, true, mode)
+		rig.turn(t, 1)
+		srv.garbage.Store(false)
+		rig.turn(t, 2)
+		rig.turn(t, 3)
+		entries := rig.st.repro.finalize()
+		if mode == reproCaptureDead {
+			if len(entries) != 0 || len(reproEntries(t, rig.dir)) != 0 {
+				t.Fatalf("dead mode kept %d entries from a recovered instance", len(entries))
+			}
+			continue
+		}
+		if len(entries) != 1 {
+			t.Fatalf("garbage mode kept %d entries, want the one garbage turn", len(entries))
+		}
+		m := readReproMeta(t, entries[0].Dir)
+		if m.Reason != "garbage" || m.Turn != 1 || m.Recovered == nil || !*m.Recovered || m.LaterTurns != 1 {
+			t.Fatalf("meta reason=%q turn=%d recovered=%v later=%d, want garbage/1/true/1",
+				m.Reason, m.Turn, m.Recovered, m.LaterTurns)
+		}
+	}
+
+	// A garbage response with nothing clean after it is recorded as not
+	// recovered.
+	srv := newReproServer(t, true)
+	rig := newReproRig(t, srv.ts.URL, true, "")
+	rig.turn(t, 1)
+	rig.turn(t, 2)
+	for _, e := range rig.st.repro.finalize() {
+		if m := readReproMeta(t, e.Dir); m.Recovered == nil || *m.Recovered {
+			t.Errorf("%s: recovered=%v, want false", e.Dir, m.Recovered)
+		}
+	}
+}
+
+// A lone U+FFFD is garbage by the run's classifier: classifyGarbage counts
+// U+FFFD runes into Replacement, and garbageReport.bad() is
+// Replacement+Nul+Control > 0, so one replacement rune anywhere flags the
+// response, at character 0 as anywhere else.
+func TestLoneReplacementIsGarbage(t *testing.T) {
+	for _, resp := range []string{"\ufffd", "\ufffdThe answer is forty-two, and that is the whole of it.", "ok \ufffd ok"} {
+		g := classifyGarbage(resp)
+		if !g.bad() || g.Replacement != 1 {
+			t.Errorf("%q: bad=%v replacement=%d", resp, g.bad(), g.Replacement)
+		}
+		sig, _ := classifyReproResponse(resp, "", "", reproRef{})
+		if sig.Kind != reproKindGarbage {
+			t.Errorf("%q: repro kind %q", resp, sig.Kind)
+		}
+	}
+	if g := classifyGarbage("\ufffdThe answer is forty-two, and that is the whole of it."); g.FirstOffset != 0 {
+		t.Errorf("first bad rune at %d, want 0", g.FirstOffset)
+	}
 }

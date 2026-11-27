@@ -439,6 +439,7 @@ func reproTarget(m reproMeta) string {
 type reproEntryResult struct {
 	Dir          string         `json:"dir"`
 	Reason       string         `json:"reason"`
+	Recovered    bool           `json:"recovered_in_run"`
 	Target       string         `json:"target"`
 	Original     reproSignature `json:"original"`
 	OrigCached   int            `json:"original_cached_tokens"`
@@ -459,6 +460,7 @@ type reproSummary struct {
 	Reproducible  int                `json:"reproducible"`
 	CleanAll      int                `json:"clean_on_all"`
 	Contamination int                `json:"cross_contamination"`
+	RecoveredRun  int                `json:"recovered_in_run"`
 	Dropped       int                `json:"dropped_over_cap"`
 	Elapsed       string             `json:"elapsed"`
 	Entries       []reproEntryResult `json:"entries"`
@@ -476,7 +478,7 @@ func runAutoRepro(ctx context.Context, c *reproCapture, entries []*reproEntry, r
 		Captured: len(entries), Contamination: c.contamination, Dropped: c.dropped}
 	fmt.Fprintf(os.Stderr, "[repro] resending %d kept request(s) x%d, one at a time (outside --timeout)\n", len(entries), repeat)
 	for _, e := range entries {
-		res := reproEntryResult{Dir: e.Dir, Reason: e.Meta.Reason, Target: reproTarget(e.Meta),
+		res := reproEntryResult{Dir: e.Dir, Reason: e.Meta.Reason, Recovered: e.recovered, Target: reproTarget(e.Meta),
 			Original: e.Meta.Signature, OrigCached: e.Meta.Usage.CachedTokens}
 		body, err := os.ReadFile(filepath.Join(e.Dir, "request.json"))
 		if err != nil {
@@ -505,6 +507,9 @@ func runAutoRepro(ctx context.Context, c *reproCapture, entries []*reproEntry, r
 			res.Attempts = append(res.Attempts, a)
 		}
 		res.Reproducible = res.Reproduces > 0
+		if res.Recovered {
+			s.RecoveredRun++
+		}
 		if res.Reproducible {
 			s.Reproducible++
 		}
@@ -530,13 +535,18 @@ func printReproSummary(s *reproSummary) {
 	}
 	fmt.Printf(" Dead-series repro  : %d captured, %d reproducible (same signature >=1/%d), %d clean on all %d, cross-contamination %d\n",
 		s.Captured, s.Reproducible, s.Repeat, s.CleanAll, s.Repeat, s.Contamination)
+	fmt.Printf("                      %d of the %d recovered later in the run\n", s.RecoveredRun, s.Captured)
 	if s.Dropped > 0 {
 		fmt.Printf("                      %d more not kept (over --repro-max)\n", s.Dropped)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	for _, e := range s.Entries {
-		fmt.Fprintf(w, "   %s\t%s\t%s\tsame=%d clean=%d differs=%d err=%d\t%s\n", filepath.Base(e.Dir), e.Reason,
-			e.Original.Kind, e.Reproduces, e.Clean, e.Differs, e.Errors, cachedList(e.Attempts))
+		rec := "died"
+		if e.Recovered {
+			rec = "recovered"
+		}
+		fmt.Fprintf(w, "   %s\t%s\t%s\t%s\tsame=%d clean=%d differs=%d err=%d\t%s\n", filepath.Base(e.Dir), e.Reason,
+			e.Original.Kind, rec, e.Reproduces, e.Clean, e.Differs, e.Errors, cachedList(e.Attempts))
 	}
 	w.Flush()
 	fmt.Printf("   %-17s: %s\n", "summary", filepath.Join(s.Dir, "summary.json"))
