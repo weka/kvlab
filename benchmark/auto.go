@@ -3054,9 +3054,8 @@ func runSingleModelBenchmark(
 		// state that just produced cross-session content, and every further
 		// request churns the caches the investigation needs intact.
 		if st.contaminationStop.Load() && benchCtx.Err() == nil {
-			termReason = termReasonContamination
 			select {
-			case termChan <- termReason:
+			case termChan <- termReasonContamination:
 			default:
 			}
 			return true
@@ -3065,9 +3064,8 @@ func runSingleModelBenchmark(
 		// Both error ceilings, ahead of every gate below. Does not touch the LLM
 		// server — it stays up for replay.
 		if st.errorAbortEarned(cfg) && benchCtx.Err() == nil {
-			termReason = termReasonError
 			select {
-			case termChan <- termReason:
+			case termChan <- termReasonError:
 			default:
 			}
 			return true
@@ -3079,9 +3077,8 @@ func runSingleModelBenchmark(
 		// termReason but can't close evaluatorDone from the outside.
 		if st.replay != nil && st.replay.Remaining() == 0 &&
 			st.seriesReplayCompleted.Load() >= int64(st.replay.Total()) {
-			termReason = termReasonReplayDone
 			select {
-			case termChan <- termReason:
+			case termChan <- termReasonReplayDone:
 			default:
 			}
 			return true
@@ -3092,9 +3089,8 @@ func runSingleModelBenchmark(
 		// must detect completion itself or it ticks until --timeout.
 		if st.routerReplay != nil && st.routerReplay.Remaining() == 0 &&
 			st.seriesReplayCompleted.Load() >= int64(st.routerReplay.Total()) {
-			termReason = termReasonReplayDone
 			select {
-			case termChan <- termReason:
+			case termChan <- termReasonReplayDone:
 			default:
 			}
 			return true
@@ -3115,9 +3111,8 @@ func runSingleModelBenchmark(
 				st.mu.Unlock()
 			}
 			if active > 0 && target > 0 && active < target {
-				termReason = termReasonReplayLowConcurrency
 				select {
-				case termChan <- termReason:
+				case termChan <- termReasonReplayLowConcurrency:
 				default:
 				}
 				return true
@@ -3126,9 +3121,8 @@ func runSingleModelBenchmark(
 
 		// Check --total limit
 		if cfg.Total > 0 && total >= int64(cfg.Total) {
-			termReason = termReasonTotal
 			select {
-			case termChan <- termReason:
+			case termChan <- termReasonTotal:
 			default:
 			}
 			return true
@@ -3337,9 +3331,8 @@ func runSingleModelBenchmark(
 				if collapseStart.IsZero() {
 					collapseStart = time.Now()
 				} else if time.Since(collapseStart) >= 2*time.Minute && benchCtx.Err() == nil {
-					termReason = termReasonCollapse
 					select {
-					case termChan <- termReason:
+					case termChan <- termReasonCollapse:
 					default:
 					}
 					return true
