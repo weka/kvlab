@@ -18,6 +18,7 @@ type Options struct {
 	Benchmark cli.BenchmarkCommands `command:"benchmark" description:"Benchmark LLM models"`
 	Router    cli.RouterCommands    `command:"router" description:"Router commands for LLM proxy and capture analysis"`
 	Eval      cli.EvalCommands      `command:"eval" description:"Evaluate LLM model capabilities"`
+	Debug     cli.DebugCommands     `command:"debug" description:"Debugging tools for captured requests"`
 }
 
 func main() {
@@ -25,6 +26,7 @@ func main() {
 	opts.Benchmark.Init()
 	opts.Router.Init()
 	opts.Eval.Init()
+	opts.Debug.Init()
 
 	parser := flags.NewParser(&opts, flags.Default)
 	parser.ShortDescription = "kvlab-core - LLM benchmarking, router/proxy, and replay toolkit"

@@ -80,6 +80,10 @@ type Config struct {
 	DialTimeout       time.Duration
 }
 
+// BackendHeader names, on every relayed response, the upstream URL that
+// served it.
+const BackendHeader = "X-Kvlab-Backend"
+
 func DefaultConfig() Config {
 	return Config{
 		MaxAttempts:       2,
@@ -540,6 +544,10 @@ func (p *Proxy) attempt(
 	dispatchAt := time.Now()
 
 	rp := *p.rp // shallow copy: per-attempt hooks, shared transport and pool
+	// upstreamURL is the exact URL this attempt posted to, returned to the
+	// client as BackendHeader so a request can later be sent again to the
+	// instance (and the cache) that served it.
+	var upstreamURL string
 	rp.Rewrite = func(pr *httputil.ProxyRequest) {
 		pr.Out.URL.Scheme = target.Scheme
 		pr.Out.URL.Host = target.Host
@@ -601,9 +609,15 @@ func (p *Proxy) attempt(
 		// Rewrite (not Director) clears inbound X-Forwarded-*, which is the
 		// not-trusting-forwarded-headers default we want (SEC-9).
 		pr.Out.Header.Set("X-Request-Id", obs.RequestID(r.Context()))
+		u := *pr.Out.URL
+		u.User, u.RawQuery = nil, ""
+		upstreamURL = u.String()
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		upstreamStatus = resp.StatusCode
+		if upstreamURL != "" {
+			resp.Header.Set(BackendHeader, upstreamURL)
+		}
 		// A large-prefill rejection is a routing signal, not an outcome: it is
 		// recognised before the flow's outcome callback, and runAttempt records
 		// it as ignored, so it never feeds the breaker, backend health or the

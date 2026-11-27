@@ -440,6 +440,7 @@ func recordReplayRequest(
 	st.valInstances.observe(metrics.SeriesGUID, metrics.SeriesNum, metrics.CycleNum,
 		metrics.GarbageChecked, metrics.ResponseGarbage,
 		uuidExpectedCount > 0, uuidFoundCount < uuidExpectedCount)
+	st.repro.observe(&metrics, uuidExpectedCount > 0, uuidFoundCount < uuidExpectedCount)
 	if metrics.LeakChecked {
 		// Counted separately from valReqs: contamination is scored on every
 		// completed request, presence only on those asked to recite, and

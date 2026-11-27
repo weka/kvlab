@@ -906,26 +906,8 @@ func (p *replayPoster) do(
 					}
 				}
 			}
-			verdict := "MID-RESPONSE (ordinary text resumes after the corruption)"
-			m.GarbageVerdict = "mid_response"
-			switch {
-			case g.EOSByte >= 0 && g.EOSByte <= g.FirstByte:
-				verdict = fmt.Sprintf("post-EOS (%d stop attempt(s), first %q at byte %d; ignore_eos continuation)", g.EOSCount, g.EOSMarker, g.EOSByte)
-				m.GarbageVerdict = "post_eos"
-			case g.tailBabble():
-				verdict = "tail garbage (corruption runs to the end of the response — nothing clean resumed before the budget ran out)"
-				m.GarbageVerdict = "tail_babble"
-			default:
-				// "Clean text after" only means DECODABLE text after. A model
-				// whose context is full of markers babbles in guid shapes,
-				// which are valid UTF-8 — observed live as a 4102-rune tail of
-				// recombined uuid fragments earning the MID-RESPONSE verdict.
-				// Novel guid-density in the tail reclassifies it.
-				if tg, tn, dense := tailGuidBabble(m.Response[g.LastByte:], own); dense {
-					verdict = fmt.Sprintf("guid-babble tail (%d guid-shaped strings, %d novel recombinations — invention, not content)", tg, tn)
-					m.GarbageVerdict = "guid_babble"
-				}
-			}
+			var verdict string
+			m.GarbageVerdict, verdict = garbageVerdictOf(m.Response, g, own)
 			fmt.Fprintf(os.Stderr,
 				"[verify] GARBAGE series=%d turn=%d session=%s instance=%s: %d\u00d7U+FFFD %d\u00d7NUL %d\u00d7ctrl runes %d..%d of %d, clean-after=%d, guids-before-garbage=%d/%d, context %s\n"+
 					"[verify]   verdict: %s\n",
@@ -980,6 +962,16 @@ func (p *replayPoster) do(
 	// Written after scoring, so the derived verdict and the bytes it came from
 	// land together: a PRESENCE_MISS beside a request that never carried the
 	// marker is a different defect from one beside a response that ignored it.
+	if st != nil && st.repro != nil {
+		missed := false
+		for _, f := range m.UUIDFound {
+			missed = missed || !f
+		}
+		if m.ResponseGarbage || missed || len(m.LeakedUUIDs) > 0 {
+			m.repro = p.reproExchangeFor(&m, req, inj, attemptURL, xRequestID, sessionID, instanceID,
+				seriesNum, turnIdx, startTime, resp, bodyBytes, respCapture.Bytes())
+		}
+	}
 	if p.dumper != nil {
 		p.dumper.dump(dumpMeta{
 			Series: seriesNum, Instance: instanceID, Turn: turnIdx,

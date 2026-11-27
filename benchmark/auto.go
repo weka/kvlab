@@ -264,6 +264,16 @@ type AutoBenchmarkConfig struct {
 	// among them, and two captures of the same bytes help nobody.
 	DumpGarbage    bool
 	DumpGarbageDir string
+	// ReproRepeat (--repro-repeat) resends every dead-series request kept
+	// under the dump directory's repro/ this many times after the run, to the
+	// backend that served it (repro.go, repro_resend.go); 0 keeps the
+	// requests without resending them.
+	ReproRepeat int
+	// ReproMax (--repro-max) caps the requests kept (default 20).
+	ReproMax int
+	// ReproNoTokenIDs (--repro-token-ids=false) stops the auto-repro asking
+	// OpenAI-compatible servers for per-token logprobs and token ids.
+	ReproNoTokenIDs bool
 	// DumpMissDir captures every presence-miss exchange (--verify only);
 	// DumpMissSubstitutedOnly narrows it to wrong-turn (substituted) misses.
 	DumpMissDir             string
@@ -1228,6 +1238,9 @@ const realtimeUngatedConcurrency = 100000
 type autoState struct {
 	mu sync.Mutex
 
+	// repro is the dead-series capture (repro.go), nil unless a dump is on.
+	repro *reproCapture
+
 	// Scaling state
 	series      int
 	concurrency int
@@ -1521,6 +1534,9 @@ type autoBenchmarkResult struct {
 	volume                volumeTotals
 	retired               retireTotals
 	replayScale           replaySizingResolution
+	reproCap              *reproCapture
+	reproEntries          []*reproEntry
+	repro                 *reproSummary
 	valWindowSessions     int
 	valWindowMarkers      int
 	valPresenceMissReqs   int64
@@ -1884,6 +1900,10 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 			repro += fmt.Sprintf(" --replay-token-scale=%.4f", res.replayScale.Scale)
 		}
 		fmt.Printf(" Reproduce with     : %s\n", repro)
+	}
+	if res.repro != nil {
+		fmt.Println(strings.Repeat("-", 62))
+		printReproSummary(res.repro)
 	}
 	fmt.Println(strings.Repeat("=", 62))
 }
@@ -2370,6 +2390,12 @@ func runSingleModelBenchmark(
 		skipClk:           newSkipClock(cfg.ReplayRealtime && cfg.ReplaySkipIdle),
 		lag:               &pacingLag{},
 		live:              cfg.liveArm,
+	}
+	// Dead-series capture rides on the request dump (any mode keeps the
+	// garbage exchanges it builds on) and covers the router-replay poster,
+	// the one path that carries the bytes and the instance history.
+	if cfg.RouterReplayFile != "" {
+		st.repro = newReproCapture(cfg.dumper, cfg.Model, cfg.ReproMax)
 	}
 	if sampler := startVLLMMetricsSampler(benchCtx, cfg.Model, cfg.VLLMMetricsURLs, st.datasetTracker, rdw); sampler != nil {
 		// stop() is deferred after rdw's close, so it runs first (LIFO) and
@@ -3442,6 +3468,7 @@ func runSingleModelBenchmark(
 	res.volume = st.volume.load()
 	res.retired = st.retired.load()
 	res.replayScale = cfg.replayScale
+	res.reproCap, res.reproEntries = st.repro, st.repro.finalize()
 	if cfg.uuidRegistry != nil {
 		_, res.valWindowMarkers, res.valWindowSessions = cfg.uuidRegistry.Stats()
 	}
@@ -3892,11 +3919,31 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 	// race with their non-blocking sendSnap → "send on closed channel" panic.
 	<-displayDone
 
+	// Dead-series auto-repro: after the load, before the summary, under a
+	// context of its own (the run's --timeout has expired or been cancelled
+	// by now, and none of this is part of the measured run). Models one after
+	// another, each request one at a time.
+	if cfg.ReproRepeat > 0 {
+		reproCtx, stopRepro := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		reqTimeout := cfg.RequestTimeout
+		if reqTimeout <= 0 {
+			reqTimeout = 5 * time.Minute
+		}
+		for i := range results {
+			r := &results[i].result
+			r.repro = runAutoRepro(reproCtx, r.reproCap, r.reproEntries, cfg.ReproRepeat, reqTimeout, !cfg.ReproNoTokenIDs)
+		}
+		stopRepro()
+	}
+
 	// Print summary.
 	if len(models) == 1 {
 		printAutoSummary(results[0].result, cfg)
 	} else {
 		printMultiModelSummary(results)
+		for _, mr := range results {
+			printReproSummary(mr.result.repro)
+		}
 	}
 
 	// Auto-generate HTML visualization if request data was saved.

@@ -9,6 +9,9 @@ import (
 
 // RequestMetrics captures metrics for a single LLM request
 type RequestMetrics struct {
+	// repro is the exchange a dead-series capture may keep (repro.go); nil
+	// unless the capture is on and the response was garbage, missed or leaked.
+	repro *reproExchange
 	// Skipped: request filtered out pre-send (--limit-context); counted as
 	// neither completed nor error by the auto aggregator.
 	Skipped    bool
