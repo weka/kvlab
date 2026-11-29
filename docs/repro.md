@@ -20,9 +20,11 @@ nothing. It covers router replay and keeps:
   afterwards. One U+FFFD anywhere in the response is enough:
   `classifyGarbage` counts U+FFFD runes, and a response is garbage when its
   U+FFFD, NUL or C0-control count is above zero. The exception is a prompt
-  that itself carries U+FFFD (replay content cut mid-UTF-8 goes out as
-  `\ufffd`). Then a U+FFFD in the response may be the model echoing its
-  input, so it is not counted as garbage. The summary counts these requests
+  that itself carries U+FFFD. Then a U+FFFD in the response may be the model
+  echoing its input, so it is not counted as garbage. kvlab's own content
+  builders cut the corpus on rune boundaries and load it as valid UTF-8, so
+  their prompts never carry U+FFFD; the rule is a safety net for prompts that
+  do. The summary counts these requests
   on its own line ("U+FFFD echoed from the prompt"), and the repro signature
   marks such a response `echoed_replacement`. NUL and control runes still
   count either way. A lone U+FFFD at character 0

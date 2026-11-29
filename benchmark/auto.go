@@ -3688,6 +3688,9 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 				return fmt.Errorf("failed to read docs directory: %w", err)
 			}
 		}
+		// Replay content is cut from this corpus, so it must be valid UTF-8
+		// itself: an invalid byte would reach the wire as U+FFFD.
+		fullDocs = strings.ToValidUTF8(fullDocs, "")
 		fmt.Printf("Documentation loaded (%d bytes). Starting auto benchmark...\n\n", len(fullDocs))
 	} else {
 		if !cfg.ReplayNoStamp && cfg.RunID == "" {

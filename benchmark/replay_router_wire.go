@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/weka/kvlab/llm"
 )
@@ -813,9 +814,16 @@ func evenShares(budget, n int) []int {
 // the server's prefix cache treats them identically.
 //
 // We slice the docs corpus starting at a hash-derived offset; for n
-// larger than len(docs)-offset we wrap. A short hash-prefixed header
-// makes the output visually distinct from neighbouring blocks for
-// debugging purposes without affecting size determinism.
+// larger than len(docs)-offset we wrap.
+//
+// Every cut falls on a rune boundary, and the output is always exactly n
+// bytes of valid UTF-8 (docs being valid UTF-8, which loading ensures):
+// the start offset moves forward to the next rune start, a chunk ends
+// before a rune that would overrun it, and a final rune that does not fit
+// in the remaining bytes is replaced by ASCII spaces. Cutting through a
+// multi-byte rune would put bytes on the wire that encoding/json turns into
+// U+FFFD, which a model may then echo back and the verify pass would score
+// as decode corruption.
 func synthText(seed string, n int, docs string) string {
 	if n <= 0 {
 		return ""
@@ -827,26 +835,44 @@ func synthText(seed string, n int, docs string) string {
 		if base == "" {
 			base = "x"
 		}
-		s := strings.Repeat(base, (n/len(base))+1)
-		return s[:n]
+		return cutRunes(strings.Repeat(base, (n/len(base))+1), n)
 	}
 	off := hashOffset(seed, len(docs))
+	for off < len(docs) && !utf8.RuneStart(docs[off]) {
+		off++
+	}
 	var b strings.Builder
 	b.Grow(n)
 	for b.Len() < n {
-		take := n - b.Len()
-		room := len(docs) - off
-		if room <= 0 {
+		if off >= len(docs) {
 			off = 0
-			room = len(docs)
 		}
-		if take > room {
-			take = room
+		end := min(off+n-b.Len(), len(docs))
+		for end > off && end < len(docs) && !utf8.RuneStart(docs[end]) {
+			end--
 		}
-		b.WriteString(docs[off : off+take])
-		off += take
+		if end == off {
+			// The next rune is longer than the bytes left.
+			b.WriteString(strings.Repeat(" ", n-b.Len()))
+			break
+		}
+		b.WriteString(docs[off:end])
+		off = end
 	}
-	return b.String()[:n]
+	return b.String()
+}
+
+// cutRunes is s[:n] on a rune boundary, padded back to n bytes with ASCII
+// spaces when the boundary falls short.
+func cutRunes(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	end := n
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + strings.Repeat(" ", n-end)
 }
 
 // replaySizing is how replay sizes synthesized content. By default every

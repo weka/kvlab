@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/weka/go-weka-observability/instrumentation"
 	"github.com/weka/kvlab/config"
@@ -29,7 +30,10 @@ func readDirectoryContents(dirPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve path %s: %w", dirPath, err)
 	}
-	return readDirectoryContentsRecursive(resolved)
+	docs, err := readDirectoryContentsRecursive(resolved)
+	// Prompts are cut from this text; an invalid byte would reach the wire
+	// as U+FFFD.
+	return strings.ToValidUTF8(docs, ""), err
 }
 
 func readDirectoryContentsRecursive(dirPath string) (string, error) {
@@ -91,7 +95,10 @@ func getModelDisplayName(modelStr string) string {
 }
 
 // stampDocsWithGUID replaces len(guid) bytes every 768 bytes throughout the document
-// to ensure no cross-series token sharing in KV cache
+// to ensure no cross-series token sharing in KV cache. Each stamp starts on a
+// rune boundary, and the continuation bytes of a rune it cuts into at its end
+// become ASCII spaces, so the document stays valid UTF-8 and its length is
+// unchanged.
 func stampDocsWithGUID(docs string, guid string) string {
 	guidLen := len(guid)
 	if guidLen == 0 || len(docs) < guidLen {
@@ -101,7 +108,17 @@ func stampDocsWithGUID(docs string, guid string) string {
 	b := []byte(docs)
 	const interval = 768
 	for pos := 0; pos+guidLen <= len(b); pos += interval {
-		copy(b[pos:pos+guidLen], guid)
+		start := pos
+		for start < len(b) && !utf8.RuneStart(b[start]) {
+			start++
+		}
+		if start+guidLen > len(b) {
+			break
+		}
+		copy(b[start:start+guidLen], guid)
+		for end := start + guidLen; end < len(b) && !utf8.RuneStart(b[end]); end++ {
+			b[end] = ' '
+		}
 	}
 	return string(b)
 }
@@ -151,6 +168,9 @@ func truncateToApproxTokens(docs string, tokens int) string {
 	byteLimit := tokens * 4
 	if byteLimit >= len(docs) {
 		return docs
+	}
+	for byteLimit > 0 && !utf8.RuneStart(docs[byteLimit]) {
+		byteLimit--
 	}
 	return docs[:byteLimit]
 }

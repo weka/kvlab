@@ -3,6 +3,7 @@ package benchmark
 import (
 	_ "embed"
 	"fmt"
+	"unicode/utf8"
 )
 
 //go:embed bench_doc.txt
@@ -28,6 +29,9 @@ func GetEmbeddedDocs(maxTokens int) (string, error) {
 		}
 		numBytes := int(float64(maxTokens) * bytesPerToken)
 		if numBytes < len(doc) {
+			for numBytes > 0 && !utf8.RuneStart(doc[numBytes]) {
+				numBytes--
+			}
 			doc = doc[:numBytes]
 		}
 	}
