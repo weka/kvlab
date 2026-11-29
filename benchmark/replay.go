@@ -419,6 +419,9 @@ func recordReplayRequest(
 		st.valBudgetShortReqs.Add(1)
 	}
 	st.volume.observe(&metrics)
+	if metrics.EchoedReplacement > 0 {
+		st.valEchoedReplacementReqs.Add(1)
+	}
 	if metrics.ResponseGarbage {
 		st.valGarbageReqs.Add(1)
 		switch metrics.GarbageVerdict {

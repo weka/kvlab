@@ -1376,24 +1376,27 @@ type autoState struct {
 	// UUID validation (replay --verify only). All zero when the
 	// feature is off — recordReplayRequest only touches these when
 	// metrics.ExpectedUUIDs is non-empty.
-	valReqs               atomic.Int64 // requests that carried >=1 expected UUID (i.e. validation ran)
-	valUUIDChecks         atomic.Int64 // total per-UUID presence checks made
-	valUUIDFound          atomic.Int64 // per-UUID presence checks that found the UUID
-	valExactMatchReqs     atomic.Int64 // requests whose first line was the exact ordered UUID list (output conformity)
-	valPresenceMissUUIDs  atomic.Int64 // per-UUID PRESENCE_MISS count (expected UUID absent)
-	valCrossContamUUIDs   atomic.Int64 // per-UUID CROSS_CONTAMINATION count (other-conversation UUID present)
-	valLeakCheckedReqs    atomic.Int64 // responses actually scanned for contamination — the denominator that zero belongs to
-	valBudgetShortReqs    atomic.Int64 // requests whose captured output budget could not carry one id, so presence was never asked
-	valMissSubstituted    atomic.Int64 // misses where the response carried another marker from this same prompt
-	valMissAbsent         atomic.Int64 // misses with no such evidence either way
-	valRecoveredPerChan   atomic.Int64 // UUIDs intact in one channel but split in the merged response
-	valEchoedTagsReqs     atomic.Int64 // responses that repeated turn names instead of guids — an ASK defect
-	valNoIDsReqs          atomic.Int64 // responses containing no guid at all — an ASK defect
-	valGarbageReqs        atomic.Int64 // responses carrying decode-level corruption (U+FFFD, NUL, stray control chars)
-	valGarbagePostEOS     atomic.Int64 // a literal stop token precedes the corruption — ignore_eos continuation
-	valGarbageTail        atomic.Int64 // corruption runs to the end of the budget, no visible marker
-	valGarbageGuidBabble  atomic.Int64 // the tail after corruption is invented uuid shapes
-	valGarbageMidResponse atomic.Int64
+	valReqs              atomic.Int64 // requests that carried >=1 expected UUID (i.e. validation ran)
+	valUUIDChecks        atomic.Int64 // total per-UUID presence checks made
+	valUUIDFound         atomic.Int64 // per-UUID presence checks that found the UUID
+	valExactMatchReqs    atomic.Int64 // requests whose first line was the exact ordered UUID list (output conformity)
+	valPresenceMissUUIDs atomic.Int64 // per-UUID PRESENCE_MISS count (expected UUID absent)
+	valCrossContamUUIDs  atomic.Int64 // per-UUID CROSS_CONTAMINATION count (other-conversation UUID present)
+	valLeakCheckedReqs   atomic.Int64 // responses actually scanned for contamination — the denominator that zero belongs to
+	valBudgetShortReqs   atomic.Int64 // requests whose captured output budget could not carry one id, so presence was never asked
+	valMissSubstituted   atomic.Int64 // misses where the response carried another marker from this same prompt
+	valMissAbsent        atomic.Int64 // misses with no such evidence either way
+	valRecoveredPerChan  atomic.Int64 // UUIDs intact in one channel but split in the merged response
+	valEchoedTagsReqs    atomic.Int64 // responses that repeated turn names instead of guids — an ASK defect
+	valNoIDsReqs         atomic.Int64 // responses containing no guid at all — an ASK defect
+	valGarbageReqs       atomic.Int64 // responses carrying decode-level corruption (U+FFFD, NUL, stray control chars)
+	valGarbagePostEOS    atomic.Int64 // a literal stop token precedes the corruption — ignore_eos continuation
+	valGarbageTail       atomic.Int64 // corruption runs to the end of the budget, no visible marker
+	valGarbageGuidBabble atomic.Int64 // the tail after corruption is invented uuid shapes
+	// valEchoedReplacementReqs: responses whose U+FFFD runes were not scored
+	// as garbage because the prompt carried U+FFFD (classifyGarbageFor).
+	valEchoedReplacementReqs atomic.Int64
+	valGarbageMidResponse    atomic.Int64
 	// valInstances holds the two signals that live between requests rather than
 	// in one — back-to-back garbage and a miss the series never recovers
 	// from. See replay_verify_series.go. Zero value is ready to use.
@@ -1516,35 +1519,36 @@ type autoBenchmarkResult struct {
 
 	// UUID validation (replay --verify only); all zero when the
 	// feature is off. See autoState's val* atomics for field meanings.
-	valReqs               int64
-	valUUIDChecks         int64
-	valUUIDFound          int64
-	valExactMatchReqs     int64
-	valPresenceMissUUIDs  int64
-	valCrossContamUUIDs   int64
-	valLeakCheckedReqs    int64
-	valBudgetShortReqs    int64
-	valMissSubstituted    int64
-	valMissAbsent         int64
-	valRecoveredPerChan   int64
-	valEchoedTagsReqs     int64
-	valNoIDsReqs          int64
-	valGarbageReqs        int64
-	valGarbagePostEOS     int64
-	valGarbageTail        int64
-	valGarbageGuidBabble  int64
-	valGarbageMidResponse int64
-	valInstances          instanceVerifyTotals
-	volume                volumeTotals
-	retired               retireTotals
-	replayScale           replaySizingResolution
-	reproCap              *reproCapture
-	reproEntries          []*reproEntry
-	repro                 *reproSummary
-	valWindowSessions     int
-	valWindowMarkers      int
-	valPresenceMissReqs   int64
-	valCrossContamReqs    int64
+	valReqs                  int64
+	valUUIDChecks            int64
+	valUUIDFound             int64
+	valExactMatchReqs        int64
+	valPresenceMissUUIDs     int64
+	valCrossContamUUIDs      int64
+	valLeakCheckedReqs       int64
+	valBudgetShortReqs       int64
+	valMissSubstituted       int64
+	valMissAbsent            int64
+	valRecoveredPerChan      int64
+	valEchoedTagsReqs        int64
+	valNoIDsReqs             int64
+	valGarbageReqs           int64
+	valGarbagePostEOS        int64
+	valGarbageTail           int64
+	valGarbageGuidBabble     int64
+	valEchoedReplacementReqs int64
+	valGarbageMidResponse    int64
+	valInstances             instanceVerifyTotals
+	volume                   volumeTotals
+	retired                  retireTotals
+	replayScale              replaySizingResolution
+	reproCap                 *reproCapture
+	reproEntries             []*reproEntry
+	repro                    *reproSummary
+	valWindowSessions        int
+	valWindowMarkers         int
+	valPresenceMissReqs      int64
+	valCrossContamReqs       int64
 }
 
 // displaySnapshot is an atomic snapshot of state for the display goroutine.
@@ -1799,6 +1803,9 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 			fmt.Printf("     guid-babble tail                   : %d\n", res.valGarbageGuidBabble)
 			fmt.Printf("     mid-response                       : %d\n", res.valGarbageMidResponse)
 		}
+		// Printed even at zero, beside the count it was taken out of, so a
+		// garbage count that dropped can be told from one that was reclassified.
+		fmt.Printf("   U+FFFD echoed from the prompt        : %d (not counted as garbage)\n", res.valEchoedReplacementReqs)
 		// Two shapes that exist only BETWEEN requests, printed beside the
 		// per-request counts because the counts cannot hold them: 40 corrupt
 		// responses one per session and 40 arriving in pairs are the same
@@ -3467,6 +3474,7 @@ func runSingleModelBenchmark(
 	res.valGarbagePostEOS = st.valGarbagePostEOS.Load()
 	res.valGarbageTail = st.valGarbageTail.Load()
 	res.valGarbageGuidBabble = st.valGarbageGuidBabble.Load()
+	res.valEchoedReplacementReqs = st.valEchoedReplacementReqs.Load()
 	res.valGarbageMidResponse = st.valGarbageMidResponse.Load()
 	res.valInstances = st.valInstances.totals()
 	res.volume = st.volume.load()

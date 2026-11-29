@@ -155,6 +155,9 @@ type RequestMetrics struct {
 	// "mid_response" (none of the above — the only class the harness's own
 	// ignore_eos setting cannot explain).
 	GarbageVerdict string
-	LeakedUUIDs    []string // "uuid(series=N)" entries for any OTHER session's UUID found here
-	ExactMatch     bool     // content OR reasoning opens with the ordered, comma-joined ExpectedUUIDs list (output conformity)
+	// EchoedReplacement: U+FFFD runes in the response not scored as garbage
+	// because the prompt carried U+FFFD too (classifyGarbageFor).
+	EchoedReplacement int
+	LeakedUUIDs       []string // "uuid(series=N)" entries for any OTHER session's UUID found here
+	ExactMatch        bool     // content OR reasoning opens with the ordered, comma-joined ExpectedUUIDs list (output conformity)
 }

@@ -490,7 +490,9 @@ func runAutoRepro(ctx context.Context, c *reproCapture, entries []*reproEntry, r
 		for k := 1; k <= repeat && ctx.Err() == nil; k++ {
 			a := rs.send(ctx, res.Target, e.Meta.APIType, e.Meta.Headers, body, e.Meta.Stream)
 			a.N = k
-			a.judge(e.Meta.Signature, e.Meta.Ref)
+			ref := e.Meta.Ref
+			ref.PromptReplacement = ref.PromptReplacement || promptHasReplacement(body)
+			a.judge(e.Meta.Signature, ref)
 			a.save(e.Dir, fmt.Sprintf("repro-%d", k))
 			switch a.Verdict {
 			case reproReproduces:

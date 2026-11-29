@@ -216,6 +216,9 @@ type reproRef struct {
 	Expected []string `json:"expected_uuids,omitempty"`
 	Own      []string `json:"own_uuids,omitempty"`
 	Leaked   []string `json:"leaked_uuids,omitempty"`
+	// PromptReplacement: the prompt carries U+FFFD, so a U+FFFD in the
+	// response may be an echo of it and is not scored as garbage.
+	PromptReplacement bool `json:"prompt_has_replacement,omitempty"`
 }
 
 // reproSignature is one response's verdict, by the benchmark's own
@@ -224,14 +227,17 @@ type reproRef struct {
 type reproSignature struct {
 	// Kind is the most specific fault: cross_contamination, garbage,
 	// presence_miss, or clean.
-	Kind           string   `json:"kind"`
-	GarbageVerdict string   `json:"garbage_verdict,omitempty"`
-	FirstBadRune   int      `json:"first_bad_rune"` // -1 when none
-	Replacement    int      `json:"replacement_runes,omitempty"`
-	Nul            int      `json:"nul_bytes,omitempty"`
-	Control        int      `json:"control_runes,omitempty"`
-	Missing        []string `json:"missing_uuids,omitempty"`
-	Leaked         []string `json:"leaked_uuids,omitempty"`
+	Kind           string `json:"kind"`
+	GarbageVerdict string `json:"garbage_verdict,omitempty"`
+	FirstBadRune   int    `json:"first_bad_rune"` // -1 when none
+	Replacement    int    `json:"replacement_runes,omitempty"`
+	Nul            int    `json:"nul_bytes,omitempty"`
+	// EchoedReplacement: U+FFFD runes left unscored because the prompt has
+	// U+FFFD (verdict echoed_replacement when nothing else is wrong).
+	EchoedReplacement int      `json:"echoed_replacement_runes,omitempty"`
+	Control           int      `json:"control_runes,omitempty"`
+	Missing           []string `json:"missing_uuids,omitempty"`
+	Leaked            []string `json:"leaked_uuids,omitempty"`
 }
 
 const (
@@ -239,6 +245,9 @@ const (
 	reproKindGarbage       = "garbage"
 	reproKindMiss          = "presence_miss"
 	reproKindClean         = "clean"
+	// reproKindEchoed: only U+FFFD the prompt also carries; not a fault, but
+	// a resend that hits it is told apart from a plainly clean one.
+	reproKindEchoed = "echoed_replacement"
 
 	reproReproduces = "reproduces"
 	reproClean      = "clean"
@@ -275,7 +284,8 @@ func classifyReproResponse(resp, content, reasoning string, ref reproRef) (repro
 		}
 	}
 	detail := ""
-	g := classifyGarbage(resp)
+	g := classifyGarbageFor(resp, ref.PromptReplacement)
+	sig.EchoedReplacement = g.EchoedReplacement
 	if g.bad() {
 		own := make(map[string]bool, len(ref.Own))
 		for _, u := range ref.Own {
@@ -291,6 +301,8 @@ func classifyReproResponse(resp, content, reasoning string, ref reproRef) (repro
 		sig.Kind = reproKindGarbage
 	case len(sig.Missing) > 0:
 		sig.Kind = reproKindMiss
+	case sig.EchoedReplacement > 0:
+		sig.Kind = reproKindEchoed
 	}
 	return sig, detail
 }
@@ -299,7 +311,7 @@ func classifyReproResponse(resp, content, reasoning string, ref reproRef) (repro
 // again (for garbage: the same verdict class; for a miss: the same markers
 // missing), none at all, or a different one.
 func compareRepro(orig, got reproSignature) string {
-	if got.Kind == reproKindClean {
+	if got.Kind == reproKindClean || got.Kind == reproKindEchoed {
 		return reproClean
 	}
 	if orig.Kind != got.Kind {
@@ -646,7 +658,7 @@ const reproBackendHeader = "X-Kvlab-Backend"
 func (p *replayPoster) reproExchangeFor(m *RequestMetrics, req RouterReplayRequest, inj *uuidInjection,
 	attemptURL, xRequestID, sessionID, instanceID string, seriesNum, turnIdx int,
 	sentAt time.Time, resp *http.Response, body, raw []byte) *reproExchange {
-	ref := reproRef{Expected: m.ExpectedUUIDs}
+	ref := reproRef{Expected: m.ExpectedUUIDs, PromptReplacement: promptHasReplacement(body)}
 	if inj != nil {
 		for _, st := range inj.StampByHash {
 			ref.Own = append(ref.Own, st.UUID)

@@ -1,6 +1,7 @@
 package benchmark
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"sort"
@@ -168,13 +169,18 @@ func indexOf(haystack, needle string) int {
 // the stack than the transport.
 type garbageReport struct {
 	Replacement int // U+FFFD runes
-	Nul         int // 0x00 bytes
-	Control     int // other C0 controls, excluding \t \n \r
-	FirstOffset int // rune offset of the first bad rune
-	LastOffset  int // rune offset of the last bad rune
-	TotalRunes  int // response length, so the offsets read as positions
-	FirstByte   int // byte offset of the first bad rune, for substring-position comparisons
-	LastByte    int // byte offset just past the last bad rune, where the tail begins
+	// EchoedReplacement counts U+FFFD runes NOT scored as corruption because
+	// the prompt itself carries U+FFFD: replay content cut mid-UTF-8 reaches
+	// the server as U+FFFD, and a model reciting that text back reproduces it
+	// faithfully. Kept so the class stays visible (echoed_replacement).
+	EchoedReplacement int
+	Nul               int // 0x00 bytes
+	Control           int // other C0 controls, excluding \t \n \r
+	FirstOffset       int // rune offset of the first bad rune
+	LastOffset        int // rune offset of the last bad rune
+	TotalRunes        int // response length, so the offsets read as positions
+	FirstByte         int // byte offset of the first bad rune, for substring-position comparisons
+	LastByte          int // byte offset just past the last bad rune, where the tail begins
 	// EOSByte/EOSMarker locate the FIRST literal stop-token in the text, if
 	// any is visible — see eosMarkers. -1 when none is. EOSCount is how many
 	// appear in total: under ignore_eos a model can stop, be forced onward,
@@ -208,7 +214,14 @@ func (g garbageReport) bad() bool { return g.Replacement+g.Nul+g.Control > 0 }
 // narrow as responseIsGarbage always was — these three signals need no
 // cooperation from the model and have no innocent cause — it just stops
 // discarding the details.
-func classifyGarbage(resp string) garbageReport {
+func classifyGarbage(resp string) garbageReport { return classifyGarbageFor(resp, false) }
+
+// classifyGarbageFor is classifyGarbage for a response to a prompt that may
+// itself contain U+FFFD. With promptHasReplacement, a U+FFFD in the response
+// can be the model echoing its input, so replacement runes count into
+// EchoedReplacement instead of corruption; NUL and stray control runes, which
+// a prompt cannot hand the model that way, still count.
+func classifyGarbageFor(resp string, promptHasReplacement bool) garbageReport {
 	g := garbageReport{FirstOffset: -1, LastOffset: -1, FirstByte: -1, EOSByte: -1}
 	runes := []rune(resp)
 	g.TotalRunes = len(runes)
@@ -216,6 +229,8 @@ func classifyGarbage(resp string) garbageReport {
 	for i, r := range runes {
 		bad := false
 		switch {
+		case r == '\uFFFD' && promptHasReplacement:
+			g.EchoedReplacement++
 		case r == '\uFFFD':
 			g.Replacement++
 			bad = true
@@ -324,4 +339,12 @@ func tailGuidBabble(tail string, own map[string]bool) (guids, novel int, dense b
 	// (every id real, none invented) out of the babble bucket.
 	dense = guids >= 3 && novel >= 1 && len(tail) > 0 && float64(covered)/float64(len(tail)) >= 0.3
 	return guids, novel, dense
+}
+
+// promptHasReplacement reports whether a request body carries U+FFFD: as raw
+// UTF-8 (EF BF BD), or as the JSON escape encoding/json writes for invalid
+// UTF-8 in a string (which is how a replay fragment cut mid-sequence goes out).
+func promptHasReplacement(body []byte) bool {
+	return bytes.Contains(body, []byte("\uFFFD")) ||
+		bytes.Contains(body, []byte(`\ufffd`)) || bytes.Contains(body, []byte(`\uFFFD`))
 }

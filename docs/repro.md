@@ -19,7 +19,13 @@ nothing. It covers router replay and keeps:
   response**, at the moment it happens, whether or not its instance recovers
   afterwards. One U+FFFD anywhere in the response is enough:
   `classifyGarbage` counts U+FFFD runes, and a response is garbage when its
-  U+FFFD, NUL or C0-control count is above zero. A lone U+FFFD at character 0
+  U+FFFD, NUL or C0-control count is above zero. The exception is a prompt
+  that itself carries U+FFFD (replay content cut mid-UTF-8 goes out as
+  `\ufffd`). Then a U+FFFD in the response may be the model echoing its
+  input, so it is not counted as garbage. The summary counts these requests
+  on its own line ("U+FFFD echoed from the prompt"), and the repro signature
+  marks such a response `echoed_replacement`. NUL and control runes still
+  count either way. A lone U+FFFD at character 0
   followed by normal text gets the `mid_response` verdict; a response that is
   nothing but U+FFFD gets `tail_babble`;
 - **every dead instance**, in either mode, using the two shapes the verify

@@ -887,7 +887,9 @@ func (p *replayPoster) do(
 		m.LeakChecked = true
 		m.LeakedUUIDs = findLeakedUUIDs(m.Response, "", own, p.registry)
 		m.GarbageChecked = true
-		if g := classifyGarbage(m.Response); g.bad() {
+		g := classifyGarbageFor(m.Response, promptHasReplacement(bodyBytes))
+		m.EchoedReplacement = g.EchoedReplacement
+		if g.bad() {
 			m.ResponseGarbage = true
 			// Printed as it happens, not just counted, and situated: WHERE the
 			// corruption sits is most of what separates its causes. A verify

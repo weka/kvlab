@@ -228,7 +228,9 @@ func RunResend(ctx context.Context, cfg ResendConfig) error {
 			}
 			a := rs.send(ctx, target, apiType, in.meta.Headers, body, in.meta.Stream)
 			a.N, a.Salt = k, salt
-			a.judge(in.orig, in.meta.Ref)
+			ref := in.meta.Ref
+			ref.PromptReplacement = ref.PromptReplacement || promptHasReplacement(body)
+			a.judge(in.orig, ref)
 			if !in.hasMeta && a.Verdict == reproDiffers {
 				// No original to compare with: say what came back.
 				a.Verdict = a.Signature.Kind
