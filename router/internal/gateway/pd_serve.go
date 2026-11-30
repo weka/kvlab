@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/weka/kvlab/router/internal/obs"
 	"github.com/weka/kvlab/router/internal/pd"
 	"github.com/weka/kvlab/router/internal/policy"
 	"github.com/weka/kvlab/router/internal/prefill"
@@ -56,6 +57,44 @@ func (s *Server) pdServe(
 		set.Stored.Record(rr)
 	}
 	return res
+}
+
+// pdServeRejected answers, under --pd-on-reject, a request a D node refused as
+// a large prefill: it is re-sent through the P/D path, a prefill leg on a P
+// node and then a decode leg on a D node. The refusal comes before any byte
+// of the response, so a streaming caller never sees it. A route without NIXL
+// params (nixl false: /v1/messages) is re-sent to a D node alone, which
+// computes the prompt.
+//
+// Everything re-sent carries the bypass, and capture is disarmed: a P node
+// that refuses too, or a D node whose NIXL pull falls short, computes the
+// rest instead of answering another 503, and a refusal that still comes is
+// the caller's.
+func (s *Server) pdServeRejected(
+	w http.ResponseWriter, r *http.Request, target Target,
+	rr *policy.RoutingRequest, body []byte, rejected proxy.Result, nixl bool,
+	accepted proxy.OnAccepted, outcome proxy.OnOutcome, auth proxy.Auth,
+) proxy.Result {
+	m := target.PD.M
+	m.Rejections.Inc()
+	if err := r.Context().Err(); err != nil {
+		return proxy.Result{Err: err}
+	}
+	attrs := []any{"tokens", rejected.PrefillTokens, "pd", nixl}
+	if rejected.Backend != nil {
+		attrs = append(attrs, "backend", rejected.Backend.URL)
+	}
+	obs.Logger(r.Context()).Info("large prefill rejected by a decode node: re-sending with the bypass", attrs...)
+	r = r.WithContext(proxy.WithoutRejectCapture(r.Context()))
+	bypassed := prefill.WithBypass(body)
+	// A fresh decision: the refused attempt's selection state is not this
+	// request's final one.
+	rr.PolicyState = nil
+	if !nixl {
+		return s.serveWithCapacityRetry(w, r, target, rr, bypassed, accepted, outcome, auth)
+	}
+	m.RejectHandoffs.Inc()
+	return s.pdServe(w, r, target, rr, bypassed, accepted, outcome, auth)
 }
 
 // runPDPrefill runs the prefill leg and returns the kv_transfer_params the P

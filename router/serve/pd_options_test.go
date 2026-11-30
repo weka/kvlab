@@ -18,6 +18,12 @@ func TestValidatePD(t *testing.T) {
 		{"with prefill split", Options{Routes: routes, PrefillSplit: true, PDPrefillBackends: []string{"http://p:8000"}}, "mutually exclusive"},
 		{"not a backend", Options{Routes: routes, PDPrefillBackends: []string{"http://x:8000"}}, "not one of"},
 		{"no decode left", Options{Routes: routes, PDPrefillBackends: []string{"http://p:8000", "http://d1:8000", "http://d2:8000"}}, "no decode backend"},
+		{"on reject", Options{Routes: routes, PDOnReject: true, PDPrefillBackends: []string{"http://p:8000"}}, ""},
+		{"on reject without a P set", Options{Routes: routes, PDOnReject: true}, "--pd-on-reject needs --pd-prefill-backends"},
+		{"on reject with the split", Options{Routes: routes, PDOnReject: true, PrefillSplit: true,
+			PDPrefillBackends: []string{"http://p:8000"}}, "cannot be combined with --prefill-split"},
+		{"on reject with dynamic pd", Options{Routes: routes, PDOnReject: true, PrefillSplit: true,
+			PrefillSplitMode: PrefillSplitPD, PDPrefillBackends: []string{"http://p:8000"}}, "cannot be combined with --prefill-split"},
 	}
 	for _, c := range cases {
 		err := c.o.validatePD()

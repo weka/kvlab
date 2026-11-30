@@ -377,6 +377,34 @@ band tends to cap the decode nodes first. The startup log prints
 `signals="prefill=[...] decode=[...]"` with each role's band. The `router_cache_*` series
 for the P flow carry `pool="<pool>:prefill"`.
 
+**P/D on reject (decode-first).** `--pd-on-reject` with `--pd-prefill-backends`
+keeps the same static P and D sets but stops sending every request through a P
+node. Each `/v1/chat/completions` and `/v1/completions` request goes to a D node
+first as an ordinary aggregated request: the D node loads what the shared KV
+tier holds of its prefix and computes the tail. Only a request the D node
+refuses as a large prefill (`503` `large_prefill_rejected`, `X-Weka-Prefill-Reject`,
+the engine's `WEKA_PREFILL_REJECT_TOKENS`) takes the P/D path above: a P leg on
+a P node, then a decode leg on a D node with its `kv_transfer_params`. Both
+legs carry `vllm_xargs.weka_prefill=1`, the engine's exemption, so neither can
+be refused again: a P node that would refuse computes the prompt, and a D node
+whose NIXL pull falls short computes the rest; a failed P leg falls back to a D
+node alone, with the exemption, as in plain P/D. The refusal arrives before any
+response byte, so the re-send is invisible to the caller, streaming included.
+P nodes never take a decode-first request; D nodes never take a P leg. A
+refused `/v1/messages` request (no field for NIXL params) is re-sent to a D
+node alone with the exemption. A request that already carries the exemption is
+served decode-only and never captured. Each re-send logs one line
+(`large prefill rejected by a decode node: re-sending with the bypass`) and
+counts in `router_prefill_rejections_total`; those re-sent through P/D also in
+`router_pd_reject_handoffs_total`, and their legs in the `router_pd_*` series.
+It is an error without `--pd-prefill-backends`, and with `--prefill-split` in
+either mode. Example, 2 P + 6 D:
+
+```
+kvlab router serve --backends=http://n1:8000,...,http://n8:8000 \
+  --pd-prefill-backends=http://n1:8000,http://n2:8000 --pd-on-reject
+```
+
 **Dynamic vanilla P/D.** `--prefill-split --prefill-split-mode=pd` runs NIXL
 prefill/decode disaggregation over a prefill set the router grows and shrinks
 from TTFT. The default, `--prefill-split-mode=reject`, is the split as
@@ -1279,7 +1307,7 @@ So alert on all three:
 | `router_retries_total{reason="capacity_saturated"}` | waits caused by every backend being full. The transient fallback cannot apply here — there was no candidate — so waiting is the only move |
 | `router_retries_total{reason="capacity_guard_blocked"}` | waits caused by the split guard. The fallback is tried BEFORE this error is returned, so a count here with `overflows_total` at zero means the threshold is too tight or off — not that the router waited instead of falling back |
 | `router_retry_wait_seconds` | latency `--retry-time-limit` added, **per request** — `_count{outcome="satisfied"}` is how many requests the waiting rescued, `{outcome="expired"}` how many spent the budget and got a 429 anyway, and the quantiles what it cost. Spans the first refusal to the *start* of the attempt that ended the wait, so it excludes that attempt's service time and stays bounded by the budget in every outcome — quantiles are comparable across them. End-to-end cost is `router_request_duration_seconds`. `retries_total` counts *attempts*, so it answers neither |
-| `router_prefill_rejections_total` | `large_prefill_rejected` 503s the router absorbed (`--prefill-split` only, like the rest of this family) |
+| `router_prefill_rejections_total` | `large_prefill_rejected` 503s the router absorbed (`--prefill-split` or `--pd-on-reject` only, like the rest of this family) |
 | `router_prefill_jobs_total{outcome,reason}` | prefill jobs. `ok` (no reason); `failed`, by `reason`: `timeout` (`--request-timeout` on the job's request to the node, counted from when it is sent, not from when it was reserved), `status_4xx` / `status_5xx`, `transport` (connection failed or broke), `rejected` (refused as a large prefill despite the bypass), `other` — the request is then sent on with the bypass; `cancelled` by the caller, `reason` `abandoned` (it left while the job waited in the router for a slot) or `client_cancelled` (while the job ran or waited out a 429) — nothing more is sent for it, and the job's slot, budget share and pending tokens are returned. A caller leaving used to count as `failed` (and took the bypass fallback); it no longer does. Each failure logs `prefill job failed` (warn), each cancellation `prefill job cancelled` (info), with the reason, backend, tokens, time waited for a slot and time running, status and error; at most one line per outcome and reason every 10s, the next one carrying `suppressed_since_last` |
 | `router_prefill_conversions_total` / `router_prefill_releases_total` | decode nodes taken out for prefill, and returned to decode as soon as their last job finishes |
 | `router_prefill_bypass_fallbacks_total{reason}` | requests served with the bypass and no prefill: `no_node` (none could be added) or `job_failed` |
@@ -1289,6 +1317,7 @@ So alert on all three:
 | `router_prefill_fallbacks_skipped_total` | rejected requests whose bypass fallback (no prefill node, or a job that did not succeed) was not sent because the caller had already left; not in `router_prefill_bypass_fallbacks_total` |
 | `router_prefill_job_moves_total` | queued prefill jobs moved to another prefill node that could start them at once |
 | `router_pd_prefill_legs_total{outcome}` | prefill legs sent to a P node (`--pd-prefill-backends` only): `ok`, `failed` (non-2xx or transport error) or `no_params` (answered without `kv_transfer_params`) |
+| `router_pd_reject_handoffs_total` | `--pd-on-reject` only: requests a D node refused as a large prefill that the router re-sent through the P/D path (the refusals themselves are `router_prefill_rejections_total`) |
 | `router_pd_fallbacks_total{reason}` | requests sent to a D node without `kv_transfer_params`, so it recomputes: `no_prefill_node`, `prefill_failed` or `no_params` |
 | `router_pd_prefill_retries_total` | prefill legs retried after every P node was saturated or the chosen one answered 429 |
 | `router_prefill_job_tokens` / `router_prefill_job_wait_seconds` | per prefill job (both split modes): the tokens it is charged against the budget, and its router wait from placement to dispatch |

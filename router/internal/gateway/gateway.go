@@ -283,17 +283,25 @@ func (s *Server) inferenceHandler(route dialect.Route, affine bool) http.Handler
 				}
 			}
 		}
-		if target.Split != nil && !prefill.HasBypass(body) {
+		// Under --pd-on-reject a request goes to a D node first, like an
+		// unsplit one, and only a large-prefill refusal takes the P/D path.
+		pdRequest := target.PD != nil && pdRoute(route.Class)
+		pdOnReject := target.PD != nil && target.PD.OnReject()
+		if (target.Split != nil || pdOnReject) && !prefill.HasBypass(body) {
 			r = r.WithContext(proxy.WithRejectCapture(r.Context()))
 		}
 		var res proxy.Result
-		if target.PD != nil && pdRoute(route.Class) {
+		if pdRequest && !pdOnReject {
 			res = s.pdServe(w, r, target, rr, body, accepted, outcome, auth)
 		} else {
 			res = s.serveWithCapacityRetry(w, r, target, rr, body, accepted, outcome, auth)
 		}
 		if res.PrefillRejected {
-			res = s.splitAndServe(w, r, target, rr, body, res, accepted, outcome, auth)
+			if pdOnReject {
+				res = s.pdServeRejected(w, r, target, rr, body, res, pdRequest, accepted, outcome, auth)
+			} else {
+				res = s.splitAndServe(w, r, target, rr, body, res, accepted, outcome, auth)
+			}
 		}
 		if res.Backend != nil {
 			obs.SetBackend(ctx, res.Backend.URL)

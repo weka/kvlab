@@ -245,9 +245,11 @@ func TestNoDeadMetrics(t *testing.T) {
 	// still fails.
 	//
 	// ForPrefill is the same indirection for the prefill split's collectors,
-	// and is held to the same condition, as is ForPD for disaggregation's.
+	// and is held to the same condition, as is ForPD for disaggregation's
+	// (with PDMetrics.EnableOnReject, which resolves the --pd-on-reject ones
+	// on the ForPD value).
 	resolver := funcBody(string(src), "func ForPool(") + funcBody(string(src), "func ForPrefill(") +
-		funcBody(string(src), "func ForPD(")
+		funcBody(string(src), "func ForPD(") + funcBody(string(src), "func (m *PDMetrics) EnableOnReject(")
 	resolverUsed, prefillResolverUsed, pdResolverUsed := false, false, false
 	for _, rel := range goFiles(t, root, false) {
 		if strings.HasPrefix(filepath.ToSlash(rel), "internal/metrics/") {

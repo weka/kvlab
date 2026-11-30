@@ -162,6 +162,10 @@ type Options struct {
 	// NIXL prefill/decode disaggregation; every other backend is a decode node.
 	// Each must be an endpoint of some route. Exclusive with PrefillSplit.
 	PDPrefillBackends []string
+	// PDOnReject is --pd-on-reject: with PDPrefillBackends, a request goes
+	// to a decode node first, and only one it refuses as a large prefill runs
+	// the P and D legs. Exclusive with PrefillSplit.
+	PDOnReject bool
 	// Per-role concurrency bands, used only with PDPrefillBackends. Zero
 	// inherits NodeConcurrency / SoftNodeConcurrency. The decode band governs
 	// the decode leg and requests that bypass P/D.
@@ -569,6 +573,14 @@ func (o Options) validatePD() error {
 	default:
 		return fmt.Errorf("router: --prefill-split-mode %q: want %s or %s", o.PrefillSplitMode, PrefillSplitReject, PrefillSplitPD)
 	}
+	if o.PDOnReject {
+		switch {
+		case o.PrefillSplit:
+			return errors.New("router: --pd-on-reject uses the static --pd-prefill-backends set; it cannot be combined with --prefill-split (either mode)")
+		case len(o.PDPrefillBackends) == 0:
+			return errors.New("router: --pd-on-reject needs --pd-prefill-backends")
+		}
+	}
 	if !o.pdOn() {
 		return nil
 	}
@@ -794,6 +806,7 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 			PrefillSplit:    opts.prefillConfig(),
 			PDPrefill:       opts.pdPrefillFor(rt),
 			PDDynamic:       opts.pdDynamicConfig(transparent),
+			PDOnReject:      opts.PDOnReject && len(opts.pdPrefillFor(rt)) > 0,
 		}, clk, log)
 		if err != nil {
 			return nil, err

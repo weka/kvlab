@@ -33,7 +33,23 @@ type Set struct {
 	// Stored, with Dynamic, records what the shared KV tier holds, for the
 	// legs' charge.
 	Stored *Stored
+	// onReject is --pd-on-reject: see EnableOnReject.
+	onReject bool
 }
+
+// EnableOnReject makes the set serve requests decode-first: a request goes to
+// a D node as an ordinary aggregated request, and only one that node refuses
+// as a large prefill (503 large_prefill_rejected) is re-sent as a prefill leg
+// on a P node and a decode leg on a D node. The P set stays static; it is
+// never combined with Dynamic.
+func (s *Set) EnableOnReject() {
+	s.onReject = true
+	s.M.EnableOnReject()
+}
+
+// OnReject reports whether the set serves requests decode-first
+// (EnableOnReject).
+func (s *Set) OnReject() bool { return s.onReject }
 
 // New builds a set from the prefill backends' URLs.
 func New(pool string, prefillURLs []string) *Set {

@@ -78,16 +78,35 @@ func (f *pdFleet) callsOf(pred func(pdCall) bool) (out []pdCall) {
 
 func newPDFleet(t *testing.T, nP, nD int, rewrite string, surface ...mockvllm.Surface) *pdFleet {
 	t.Helper()
+	c := pdFleetConfig{nP: nP, nD: nD, rewrite: rewrite}
+	if len(surface) > 0 {
+		c.surface = surface[0]
+	}
+	return newPDFleetWith(t, c)
+}
+
+// pdFleetConfig is a pdFleet's shape. rejectTokens is every engine's
+// PrefillRejectTokens; onReject serves the split decode-first
+// (--pd-on-reject).
+type pdFleetConfig struct {
+	nP, nD       int
+	rewrite      string
+	surface      mockvllm.Surface
+	rejectTokens int
+	onReject     bool
+}
+
+func newPDFleetWith(t *testing.T, cfg pdFleetConfig) *pdFleet {
+	t.Helper()
+	nP, nD, rewrite := cfg.nP, cfg.nD, cfg.rewrite
 	f := &pdFleet{nP: nP}
 	reg := registry.New(registry.Options{})
 	var pURLs []string
 	for i := range nP + nD {
-		eng := mockvllm.NewEngine(mockvllm.Config{DefaultMaxTokens: 4})
+		eng := mockvllm.NewEngine(mockvllm.Config{DefaultMaxTokens: 4, PrefillRejectTokens: cfg.rejectTokens})
 		t.Cleanup(eng.Close)
 		ms := mockvllm.NewServer(eng)
-		if len(surface) > 0 {
-			ms.Surface = surface[0]
-		}
+		ms.Surface = cfg.surface
 		ms.EngineID = "engine-" + string(rune('a'+i))
 		f.servers = append(f.servers, ms)
 		h := ms.Handler()
@@ -126,8 +145,12 @@ func newPDFleet(t *testing.T, nP, nD int, rewrite string, surface ...mockvllm.Su
 			pURLs = append(pURLs, ts.URL)
 		}
 	}
+	set := pd.New("default", pURLs)
+	if cfg.onReject {
+		set.EnableOnReject()
+	}
 	p := &pool.Pool{Name: "default", Registry: reg, Flow: mustFlow(t, pdFlow()),
-		PD: pd.New("default", pURLs), PDFlow: mustFlow(t, pdFlow())}
+		PD: set, PDFlow: mustFlow(t, pdFlow())}
 	tbl, err := routing.NewTable([]routing.Rule{{Pool: p, RewriteModel: rewrite}})
 	if err != nil {
 		t.Fatal(err)

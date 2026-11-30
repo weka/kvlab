@@ -13,6 +13,7 @@ import (
 	"github.com/weka/kvlab/router/internal/policy"
 	"github.com/weka/kvlab/router/internal/policy/affinity"
 	"github.com/weka/kvlab/router/internal/pool"
+	"github.com/weka/kvlab/router/internal/prefill"
 	"github.com/weka/kvlab/router/internal/registry"
 )
 
@@ -71,5 +72,31 @@ func TestPDRolesRunTheirOwnConcurrencyBands(t *testing.T) {
 	lease.Acquire(b)
 	if err := selectOn(p.PDFlow, b); !saturated(err) {
 		t.Errorf("inherited prefill band at 16: err = %v, want saturated", err)
+	}
+}
+
+// PDOnReject marks a static P set decode-first, and is refused without one.
+func TestPDOnRejectNeedsAStaticPrefillSet(t *testing.T) {
+	cfg := func(pdPrefill []string, dynamic *prefill.Config) pool.Config {
+		return pool.Config{
+			Name:       "default",
+			Backends:   []pool.Backend{{URL: "http://d:8000"}, {URL: "http://p:8000"}},
+			PDPrefill:  pdPrefill,
+			PDDynamic:  dynamic,
+			PDOnReject: true,
+		}
+	}
+	p, err := pool.New(cfg([]string{"http://p:8000"}, nil), clock.NewFake(time.Time{}), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.PD == nil || !p.PD.OnReject() {
+		t.Fatal("static P set not marked decode-first")
+	}
+	if _, err := pool.New(cfg(nil, nil), clock.NewFake(time.Time{}), slog.Default()); err == nil {
+		t.Error("PDOnReject without a P set was accepted")
+	}
+	if _, err := pool.New(cfg([]string{"http://p:8000"}, &prefill.Config{}), clock.NewFake(time.Time{}), slog.Default()); err == nil {
+		t.Error("PDOnReject with dynamic P/D was accepted")
 	}
 }

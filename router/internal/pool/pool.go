@@ -90,6 +90,10 @@ type Config struct {
 	// request's prefill leg is one of its jobs. Its PD, Initial, PoolName, Clock, CostPick
 	// and OnModeChange are filled in here.
 	PDDynamic *prefill.Config
+	// PDOnReject serves the static P/D split decode-first: only a request a
+	// D node refuses as a large prefill runs the P and D legs
+	// (pd.Set.EnableOnReject). It needs PDPrefill and excludes PDDynamic.
+	PDOnReject bool
 
 	// OnCircuitTransition, when set, is attached to every backend as it joins,
 	// so an operator can tell an overload from an outage.
@@ -208,12 +212,18 @@ func New(cfg Config, clk clock.Clock, log *slog.Logger) (*Pool, error) {
 		p.Split = prefill.New(sc)
 	}
 
+	if cfg.PDOnReject && (len(cfg.PDPrefill) == 0 || cfg.PDDynamic != nil) {
+		return nil, fmt.Errorf("pool %q: P/D on reject needs a static prefill set and no dynamic P/D", cfg.Name)
+	}
 	if pdOn {
 		if cfg.PrefillSplit != nil {
 			return nil, fmt.Errorf("pool %q: prefill/decode disaggregation and the prefill split are mutually exclusive", cfg.Name)
 		}
 		p.PD = pd.New(cfg.Name, cfg.PDPrefill)
 		p.PDFlow = pflow
+		if cfg.PDOnReject {
+			p.PD.EnableOnReject()
+		}
 		if cfg.PDDynamic != nil {
 			ec := *cfg.PDDynamic
 			ec.PD, ec.Initial = true, cfg.PDPrefill

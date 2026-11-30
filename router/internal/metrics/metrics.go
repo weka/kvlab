@@ -593,6 +593,10 @@ var (
 		Name: "router_pd_fallbacks_total",
 		Help: "Requests sent to a D node without kv_transfer_params, so it recomputes the prompt: no_prefill_node, prefill_failed or no_params.",
 	}, []string{"pool", "reason"})
+	PDRejectHandoffs = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "router_pd_reject_handoffs_total",
+		Help: "Under --pd-on-reject: requests a decode node refused as a large prefill (503 large_prefill_rejected) that the router re-sent through the P/D path. Their refusals are router_prefill_rejections_total; one whose caller left first is not re-sent.",
+	}, []string{"pool"})
 	PDPrefillRetries = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "router_pd_prefill_retries_total",
 		Help: "Prefill legs retried after every P node was saturated or the chosen one answered 429.",
@@ -662,8 +666,18 @@ type PDMetrics struct {
 	DecodeStarved, DecodeStarvedFraction             prometheus.Gauge
 	DecodeUnderutilized, DecodeUnderutilizedFraction prometheus.Gauge
 	DrainCandidates                                  prometheus.Gauge
-	actions                                          *prometheus.CounterVec
-	nodeEst                                          *prometheus.GaugeVec
+	// Rejections and RejectHandoffs are nil until EnableOnReject: their
+	// series exist only for a pool that runs --pd-on-reject.
+	Rejections, RejectHandoffs prometheus.Counter
+	pool                       string
+	actions                    *prometheus.CounterVec
+	nodeEst                    *prometheus.GaugeVec
+}
+
+// EnableOnReject resolves the --pd-on-reject collectors, at 0.
+func (m *PDMetrics) EnableOnReject() {
+	m.Rejections = PrefillRejections.WithLabelValues(m.pool)
+	m.RejectHandoffs = PDRejectHandoffs.WithLabelValues(m.pool)
 }
 
 // ForPD resolves a pool's disaggregation collectors, every series at 0.
@@ -673,6 +687,7 @@ func ForPD(pool string) *PDMetrics {
 		actions.WithLabelValues(ar[0], ar[1])
 	}
 	return &PDMetrics{
+		pool:                        pool,
 		LegOK:                       PDPrefillLegs.WithLabelValues(pool, "ok"),
 		LegFailed:                   PDPrefillLegs.WithLabelValues(pool, "failed"),
 		LegNoParams:                 PDPrefillLegs.WithLabelValues(pool, "no_params"),
@@ -738,7 +753,7 @@ func All() []prometheus.Collector {
 		RequestsShed, SaturationRejects, BackendCapExceeded, observedShadow,
 		PrefillRejections, PrefillJobs, PrefillConversions, PrefillDrainsDeferred, PrefillReleases, PrefillJobTokens, PrefillJobWait,
 		PrefillBypassFallbacks, PrefillFallbacksSkipped, PrefillJobRetries, PrefillJobMoves, PrefillQueuedJobs, PrefillNodes, PrefillNodeMode, PrefillPendingTokens,
-		PDPrefillLegs, PDFallbacks, PDPrefillRetries, PDLegSeconds, PDPrefillServiceSeconds, PDPrefillHeldTokens,
+		PDPrefillLegs, PDFallbacks, PDRejectHandoffs, PDPrefillRetries, PDLegSeconds, PDPrefillServiceSeconds, PDPrefillHeldTokens,
 		PDTTFTWindowMean, PDTTFTWindowSamples, PDProvisionActions, PDPrefillNodeEst,
 		PDDecodeStarved, PDDecodeStarvedFraction, PDDecodeUnderutilized, PDDecodeUnderutilizedFraction, PDDrainCandidates,
 	}
