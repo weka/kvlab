@@ -39,8 +39,8 @@ func TestCacheTierPins(t *testing.T) {
 		want   tierWant
 	}{
 		{"vLLM compute", vllmEngine, "local_compute", "pd-weka", tierWant{"compute", "compute", "#c0504d"}},
-		{"vLLM GPU prefix cache", vllmEngine, "local_cache_hit", "pd-weka", tierWant{"gpu", "GPU memory", "#756a99"}},
-		{"vLLM GPU prefix cache, mooncake arm", vllmEngine, "local_cache_hit", "agg-mooncake", tierWant{"gpu", "GPU memory", "#756a99"}},
+		{"vLLM GPU prefix cache", vllmEngine, "local_cache_hit", "pd-weka", tierWant{"gpu", "hbm", "#756a99"}},
+		{"vLLM GPU prefix cache, mooncake arm", vllmEngine, "local_cache_hit", "agg-mooncake", tierWant{"gpu", "hbm", "#756a99"}},
 		{"vLLM weka", vllmEngine, "external_kv_transfer", "pd-weka", tierWant{"weka", "weka", "#7C03EC"}},
 		{"vLLM weka, campaign alias", vllmEngine, "external_kv_transfer", "v41flash-h200-2xtp4-weka-rdma", tierWant{"weka", "weka", "#7C03EC"}},
 		{"vLLM weka, file name", vllmEngine, "external_kv_transfer", "dynamic_http___h_8000_v1_type_openai_vllm_alias_agg-weka", tierWant{"weka", "weka", "#7C03EC"}},
@@ -49,7 +49,7 @@ func TestCacheTierPins(t *testing.T) {
 		{"vLLM DRAM offload", vllmEngine, "external_kv_transfer", "vllm-dram", tierWant{"dram", "DRAM", "#4fb3bf"}},
 		{"vLLM unnamed connector", vllmEngine, "external_kv_transfer", "baseline", tierWant{"external", "external connector", "#E8A33D"}},
 		{"vLLM spec host is not the connector", vllmEngine, "external_kv_transfer", "dynamic_http___weka-router_8000_v1_alias_baseline", tierWant{"external", "external connector", "#E8A33D"}},
-		{"sglang device", sglangEngine, "device", "sglang-kimi-k3-weka", tierWant{"gpu", "GPU memory", "#756a99"}},
+		{"sglang device", sglangEngine, "device", "sglang-kimi-k3-weka", tierWant{"gpu", "hbm", "#756a99"}},
 		{"sglang host", sglangEngine, "host", "sglang-kimi-k3-weka", tierWant{"dram", "DRAM", "#4fb3bf"}},
 		{"sglang storage", sglangEngine, "storage", "sglang-kimi-k3-weka", tierWant{"storage", "storage", "#7C03EC"}},
 	}
@@ -109,10 +109,12 @@ func TestTemplatesDrawTiersThroughOneLookup(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"const style = bandStyle(s, b.n);",   // Metrics band and tooltip
-		"seriesTiers(DATA).forEach(",         // Metrics legend
-		"mixTok[mixCat(s, bd.n)][b]",         // 3D fill
-		"MIX_CAT_COLOR[c] = CACHE_TIERS[c].", // 3D colours and labels
+		"const style = bandStyle(s, b.n);",    // Metrics band and tooltip
+		"seriesTiers(DATA).forEach(",          // Metrics legend
+		"mixTok[mixCat(s, bd.n)][b]",          // 3D fill
+		"MIX_CAT_COLOR[c] = CACHE_TIERS[c].",  // 3D fill colours and labels
+		"per[i].color = rgb(seriesColors[i])", // 3D lines use the series colours
+		"[CACHE_TIERS.weka.color, ",           // series ramps lead with the tier colour
 	} {
 		if !strings.Contains(viz, want) {
 			t.Errorf("report template missing %q", want)
@@ -137,7 +139,7 @@ func TestReportChartsDrawTiersJS(t *testing.T) {
 	}
 	dir := t.TempDir()
 	base := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
-	for _, alias := range []string{"pd-weka", "agg-mooncake", "vllm-dram", "baseline"} {
+	for _, alias := range []string{"pd-weka", "agg-mooncake", "vllm-dram", "baseline", "hbm"} {
 		rec, smp := benchFixtureData(alias, base) // vLLM, local hits on disk as "host"
 		writeMixedJSONL(t, dir, alias, rec, smp)
 	}
@@ -146,11 +148,12 @@ func TestReportChartsDrawTiersJS(t *testing.T) {
 	script := generateInteractiveScript(t, dir, 4)
 
 	want := map[string]map[string]tierWant{
-		"pd-weka":        {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "GPU memory", "#756a99"}, "external": {"weka", "weka", "#7C03EC"}},
-		"agg-mooncake":   {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "GPU memory", "#756a99"}, "external": {"mooncake", "Mooncake", "#8ad6de"}},
-		"vllm-dram":      {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "GPU memory", "#756a99"}, "external": {"dram", "DRAM", "#4fb3bf"}},
-		"baseline":       {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "GPU memory", "#756a99"}, "external": {"external", "external connector", "#E8A33D"}},
-		"sglang-k3-weka": {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "GPU memory", "#756a99"}, "host": {"dram", "DRAM", "#4fb3bf"}, "storage": {"storage", "storage", "#7C03EC"}},
+		"pd-weka":        {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "hbm", "#756a99"}, "external": {"weka", "weka", "#7C03EC"}},
+		"agg-mooncake":   {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "hbm", "#756a99"}, "external": {"mooncake", "Mooncake", "#8ad6de"}},
+		"vllm-dram":      {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "hbm", "#756a99"}, "external": {"dram", "DRAM", "#4fb3bf"}},
+		"baseline":       {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "hbm", "#756a99"}, "external": {"external", "external connector", "#E8A33D"}},
+		"hbm":            {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "hbm", "#756a99"}, "external": {"external", "external connector", "#E8A33D"}},
+		"sglang-k3-weka": {"compute": {"compute", "compute", "#c0504d"}, "gpu": {"gpu", "hbm", "#756a99"}, "host": {"dram", "DRAM", "#4fb3bf"}, "storage": {"storage", "storage", "#7C03EC"}},
 	}
 	wantJSON, err := json.Marshal(want)
 	if err != nil {
@@ -176,7 +179,15 @@ __el("chart").getContext = () => {
 	probe := `
 function assert(ok, msg) { if (!ok) throw new Error(msg); }
 const WANT = ` + string(wantJSON) + `;
-assert(DATA.length === 5, "five arms, got " + DATA.length);
+assert(DATA.length === 6, "six arms, got " + DATA.length);
+// Series colours, shared by the Metrics lines, the 3D lines and the public
+// export: the first arm of a tier class is drawn in its tier's colour.
+const ARM_COLOR = { "pd-weka": "#7C03EC", "agg-mooncake": "#8ad6de", "vllm-dram": "#4fb3bf", "hbm": "#756a99" };
+Object.keys(ARM_COLOR).forEach(n => {
+  const i = DATA.findIndex(s => s.name === n);
+  assert(i >= 0 && seriesColors[i] === ARM_COLOR[n], n + ": series colour " + seriesColors[i] + ", want " + ARM_COLOR[n]);
+});
+assert(seriesColors[DATA.findIndex(s => s.name === "sglang-k3-weka")] !== "#7C03EC", "a second weka arm takes the next tint");
 document.getElementById("showCacheMix").checked = true;
 viewTMin = -1e9; viewTMax = 1e9;
 DATA.forEach((s, si) => {
@@ -205,7 +216,7 @@ DATA.forEach((s, si) => {
 });
 hiddenSeries = new Set();
 const legend = Object.values(__elements).map(e => e.innerHTML || "").find(h => h.includes("Cache Mix")) || "";
-["GPU memory", "weka", "Mooncake", "DRAM", "storage", "external connector", "compute"].forEach(l =>
+["hbm", "weka", "Mooncake", "DRAM", "storage", "external connector", "compute"].forEach(l =>
   assert(legend.includes("</span>" + l + " "), "legend lacks " + l + ": " + legend));
 assert(!legend.includes("</span>host "), "legend says host: " + legend);
 assert(JSON.stringify(V3.tiers.cats) === JSON.stringify(["compute", "gpu", "dram", "mooncake", "storage", "weka", "external"]),

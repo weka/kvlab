@@ -53,7 +53,7 @@ var cacheTierOrder = []string{"compute", "gpu", "dram", "mooncake", "storage", "
 // connector must not borrow any known tier's colour.
 var cacheTiers = map[string]cacheTier{
 	"compute":  {Label: "compute", Color: "#c0504d", Alpha: tierAlphaMuted},
-	"gpu":      {Label: "GPU memory", Color: "#756a99", Alpha: tierAlphaMuted},
+	"gpu":      {Label: "hbm", Color: "#756a99", Alpha: tierAlphaMuted},
 	"dram":     {Label: "DRAM", Color: "#4fb3bf", Alpha: tierAlphaMuted},
 	"mooncake": {Label: "Mooncake", Color: "#8ad6de", Alpha: tierAlphaVivid},
 	"storage":  {Label: "storage", Color: "#7C03EC", Alpha: tierAlphaVivid},

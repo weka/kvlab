@@ -178,9 +178,8 @@ Each is a sum over the requests that completed without error. The request data
 carries the operands and per-request ratios: `volume_captured_input_tokens`,
 `volume_captured_input_bytes`, `volume_wire_input_bytes`,
 `volume_output_target_tokens`, `volume_input`, `volume_input_bytes`,
-`volume_output`. The HTML report's summary panel has a **Volume** column
-(bytes on hover) for the selected timeframe, and its CSV exports carry the
-operand columns.
+`volume_output`. The HTML report's per-request CSV exports carry the operand
+columns; its summary table does not show volume conformity.
 
 A session instance whose prompt outgrows the context is retired: its remaining
 turns are not sent, since prompts only grow. `--limit-context` retires at the

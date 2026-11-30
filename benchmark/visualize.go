@@ -1128,6 +1128,9 @@ function getAlias(name) {
 }
 function classifyAlias(a) {
   if (a === "gpu") return "gpu";
+  // Mooncake before dram: "mooncake-dram" is a Mooncake arm (armConnector in
+  // cache_tiers.go matches the same way).
+  if (/mooncake/.test(a)) return "mooncake";
   if (/(?:^|[-_])hbm(?:$|[-_])/.test(a) || /^hbm/.test(a)) return "gpu"; // no-offload arms are named "hbm"
   if (/(?:^|[-_])gds(?:$|[-_])/.test(a)) return "weka";
   // Token anywhere, like hbm: campaign aliases carry model/hardware prefixes
@@ -1142,6 +1145,7 @@ function sortKey(name) {
   const c = classifyAlias(getAlias(name));
   if (c === "gpu") return "0_" + name;
   if (c === "dram") return "1_" + name;
+  if (c === "mooncake") return "2_" + name;
   if (c === "weka") return "9_" + name;  // weka last
   return "5_" + name; // others in between, alphabetical
 }
@@ -1353,37 +1357,36 @@ function applyCtxFilter(minTok, maxTok) {
   draw();
 }
 
+` + mixBandStyleJS + `
 // --- Color assignment (official WEKA brand, neutral-first) ---
-// Multi-series palettes are restrained tints DERIVED from the brand set so
-// a 2-8 series report reads as one family: weka arms a purple ramp
-// (#7C03EC/#C79FF1 family), hbm/gpu a muted green ramp, dram a muted cyan
-// ramp, the fallback dimmed yellow/green/slate tints. Position and the legend carry identity;
-// full saturation belongs to the external-KV accent alone, and #FF6B6B is
-// reserved for errors.
+// An arm named for a cache tier (hbm, dram, mooncake, weka) takes a ramp led
+// by that tier's CACHE_TIERS colour, so the first arm of a class is drawn in
+// exactly the colour its tier fills the cache mix with, in every view (the
+// Metrics lines, the 3D lines and fill, the public export). Later arms of the
+// class step through restrained tints of the same family; the fallback is
+// dimmed yellow/green/slate tints. #FF6B6B is reserved for errors.
 const OTHER_PALETTE = [
   "#ab9a64","#8a95a3","#a678e8","#5f987d","#b98f83","#c2b078",
   "#8d5fd6","#707c8a","#75b094","#d0b3f5","#9aa5b1","#c9b8e8",
 ];
-const GPU_VARIANTS = ["#5fae7a","#4c9466","#78c290","#3e7a54","#92d2a6"]; // hbm: muted green
-const DRAM_VARIANTS = ["#4fb3bf","#3e9aa6","#6cc6d0","#2f7f89","#8ad6de"]; // dram: muted cyan
-const WEKA_VARIANTS = [
-  "#a678e8","#C79FF1","#8d5fd6","#b58ff0","#7745c0","#d0b3f5",
-];
+const CLASS_VARIANTS = {
+  gpu:      [CACHE_TIERS.gpu.color, "#8a80ad", "#615886", "#9d94bf", "#4f4772"],
+  dram:     [CACHE_TIERS.dram.color, "#3e9aa6", "#6cc6d0", "#2f7f89", "#5aa9b3"],
+  mooncake: [CACHE_TIERS.mooncake.color, "#b5e8ec", "#6fc9d2", "#a0dfe5", "#c9f0f2"],
+  weka:     [CACHE_TIERS.weka.color, "#a678e8", "#C79FF1", "#8d5fd6", "#b58ff0", "#7745c0", "#d0b3f5"],
+};
 
 const seriesColors = [];
 {
-  let gpuIdx = 0, dramIdx = 0, wekaIdx = 0, otherIdx = 0;
+  const idx = {};
+  let otherIdx = 0;
   DATA.forEach(s => {
     const c = classifyAlias(getAlias(s.name));
-    if (c === "gpu") {
-      seriesColors.push(GPU_VARIANTS[gpuIdx % GPU_VARIANTS.length]);
-      gpuIdx++;
-    } else if (c === "dram") {
-      seriesColors.push(DRAM_VARIANTS[dramIdx % DRAM_VARIANTS.length]);
-      dramIdx++;
-    } else if (c === "weka") {
-      seriesColors.push(WEKA_VARIANTS[wekaIdx % WEKA_VARIANTS.length]);
-      wekaIdx++;
+    const ramp = CLASS_VARIANTS[c];
+    if (ramp) {
+      idx[c] = idx[c] || 0;
+      seriesColors.push(ramp[idx[c] % ramp.length]);
+      idx[c]++;
     } else {
       seriesColors.push(OTHER_PALETTE[otherIdx % OTHER_PALETTE.length]);
       otherIdx++;
@@ -1617,9 +1620,6 @@ function isZoomed() { return viewTMin !== globalTMin || viewTMax !== globalTMax;
 // its prompt); "completed" counts only non-errors.
 function windowStats(records, tLo, tHi) {
   let ok = 0, err = 0, inTok = 0, caTok = 0, outTok = 0;
-  // Volume conformity sums (see volume.go): over non-error requests that
-  // carry the operand and, for input, a server prompt count.
-  let vInSrv = 0, vInCap = 0, vInWire = 0, vInCapB = 0, vOut = 0, vOutTgt = 0;
   let tFirst = Infinity, tLast = -Infinity;
   // TTFT percentiles come from non-error requests that actually reported a
   // first token, matching the plotted rolling-percentile lines exactly — so a
@@ -1630,11 +1630,6 @@ function windowStats(records, tLo, tHi) {
     if (r.err) err++; else {
       ok++;
       if (r.ttft > 0) ttfts.push(r.ttft);
-      const srv = (r.in || 0) + (r.ca || 0);
-      if (r.vct > 0 && srv > 0) {
-        vInSrv += srv; vInCap += r.vct; vInWire += (r.vwb || 0); vInCapB += (r.vcb || 0);
-      }
-      if (r.vot > 0) { vOut += (r.out || 0); vOutTgt += r.vot; }
     }
     inTok += (r.in || 0);
     caTok += (r.ca || 0);
@@ -1655,9 +1650,6 @@ function windowStats(records, tLo, tHi) {
   if (spanSec <= 0) spanSec = Math.max((tHi - tLo) / 1000, 1);
   return {
     ok, err, total, inTok, caTok, outTok, prompt: inTok + caTok, spanSec,
-    volIn: vInCap > 0 ? vInSrv / vInCap * 100 : NaN,
-    volInBytes: vInCapB > 0 ? vInWire / vInCapB * 100 : NaN,
-    volOut: vOutTgt > 0 ? vOut / vOutTgt * 100 : NaN,
     ttft50: percentileSorted(sortedTtft, 0.5),
     ttft95: percentileSorted(sortedTtft, 0.95),
     ttftN: sortedTtft.length,
@@ -1796,16 +1788,7 @@ const SUMMARY_METRICS = [
   { key: "cached",  short: "Cached input", label: "Share of prompt tokens served from cache rather than recomputed. Token share, not the share of requests that hit.", better: "up",
     val: st => st.prompt > 0 ? st.caTok / st.prompt * 100 : 0,
     fmt: st => st.prompt > 0 ? (st.caTok / st.prompt * 100).toFixed(1) + "%" : "-" },
-  // How much of the captured request volume the replay put through: server
-  // prompt tokens over the capture's, and completion tokens over the
-  // max_tokens sent (volume.go). Not compared against a baseline -- 100% is
-  // the target, not "more is better".
-  { key: "vol",     short: "Volume", label: "Volume conformity (replay): prompt tokens the server reported over the captured prompt tokens (input), and output tokens over the max_tokens sent (output). Hover a cell for the request-bytes ratio.", better: "up", noRatio: true,
-    val: st => st.volIn,
-    fmt: st => (isFinite(st.volIn) || isFinite(st.volOut))
-      ? "in " + fmtVolPct(st.volIn) + " · out " + fmtVolPct(st.volOut) : "-" },
 ];
-function fmtVolPct(v) { return isFinite(v) ? v.toFixed(1) + "%" : "-"; }
 
 // --- Ratio to a baseline arm ---
 // The question asked of these reports is almost always "how much
@@ -1996,7 +1979,7 @@ function renderSummary(perSeries) {
       // Ratio to the baseline arm, on every row but the baseline's own.
       const rEl = sumRatios[si][mi];
       let rText = "";
-      if (baseStats && st && si !== BASELINE_INDEX && !m.noRatio) {
+      if (baseStats && st && si !== BASELINE_INDEX) {
         rText = fmtRatio(m.val(st), m.val(baseStats));
       }
       rEl.textContent = rText;
@@ -2027,10 +2010,6 @@ function renderSummary(perSeries) {
       // them rather than presenting 3 samples as a p95.
       if ((m.key === "ttft50" || m.key === "ttft95") && st) {
         valEl.title = st.ttftN + " non-error requests reported a first token in this window";
-      }
-      if (m.key === "vol" && st) {
-        valEl.title = "input " + fmtVolPct(st.volIn) + " of captured prompt tokens (request bytes " +
-          fmtVolPct(st.volInBytes) + " of captured), output " + fmtVolPct(st.volOut) + " of max_tokens sent";
       }
       if (m.key === "err1k") valEl.classList.toggle("err-hot", !!st && st.err > 0);
     });
@@ -2230,10 +2209,10 @@ function tickStats(tickTime) {
 // --- Cache-mix overlay (engine prompt-source metrics samples) ---
 // Per-minute source mix rendered as one horizontal band per sampled series,
 // stacked from the top of the plot area. Each band draws as its cache tier
-// (series.bandTiers, styled by CACHE_TIERS — see cache_tiers.go), the same
-// lookup the tooltip, legend, public export and 3D fill use. The
-// active-dataset token line is drawn inside each band against a shared scale.
-` + mixBandStyleJS + `
+// (series.bandTiers, styled by CACHE_TIERS, defined with the series palettes
+// above — see cache_tiers.go), the same lookup the tooltip, legend, public
+// export and 3D fill use. The active-dataset token line is drawn inside each
+// band against a shared scale.
 
 // DOM-free helpers (fmtTokens/mixAt/adtAt/mixTotalMax/mixStackHeight/
 // mixRate/placeTooltip): unit-tested under node by
@@ -3563,7 +3542,7 @@ if (HAS_CACHE_MIX) {
   });
   lbl.innerHTML = '<input type="checkbox" id="showCacheMix"> ' +
     '<span class="help-label" id="hlpCacheMix" tabindex="0" aria-describedby="helpTip" ' +
-    'data-tip="Where prompt tokens came from: compute, GPU memory, DRAM, storage, or the KV connector the arm ran (weka, Mooncake, DRAM offload).">Cache Mix</span> ' +
+    'data-tip="Where prompt tokens came from: compute, hbm (GPU prefix cache), DRAM, storage, or the KV connector the arm ran (weka, Mooncake, DRAM offload).">Cache Mix</span> ' +
     swatches +
     '<span style="color:' + ADT_LINE_COLOR + '">&#8213;</span>active dataset (tokens)';
   document.querySelector(".controls").appendChild(lbl);
@@ -3997,7 +3976,7 @@ const SUMMARY_CSV_COLUMNS = {
   in: "input_tokens", out: "output_tokens", reqs: "requests",
   inrate: "input_tokens_per_sec", outrate: "output_tokens_per_sec",
   ttft50: "ttft_p50_ms", ttft95: "ttft_p95_ms", err1k: "errors_per_1k",
-  cached: "cached_input_pct", vol: "volume_input_pct",
+  cached: "cached_input_pct",
 };
 
 // summaryRatioPct mirrors fmtRatio's own gating exactly (a zero/negative/
@@ -4504,7 +4483,7 @@ function buildPublicReportHtml(resolutionMs) {
 
   const map = {
     "@@PUB_CACHEMIX_CHECKBOX@@": hasCacheMix
-      ? '<label><input type="checkbox" id="showCacheMix"> <span class="help-label" data-tip="Where prompt tokens came from: compute, GPU memory, DRAM, storage, or the KV connector the arm ran (weka, Mooncake, DRAM offload).">Cache Mix</span></label>'
+      ? '<label><input type="checkbox" id="showCacheMix"> <span class="help-label" data-tip="Where prompt tokens came from: compute, hbm (GPU prefix cache), DRAM, storage, or the KV connector the arm ran (weka, Mooncake, DRAM offload).">Cache Mix</span></label>'
       : "",
     "@@PUB_SUMMARY_LABEL@@": pubEsc("full run (" + formatTickLabel(Math.round(runLengthSec)) + ")"),
     "@@PUB_HASRATIOS_CLASS@@": baselineIdx >= 0 ? ' class="has-ratios"' : "",

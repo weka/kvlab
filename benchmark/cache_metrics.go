@@ -614,7 +614,7 @@ type cacheMetricsSample struct {
 // canonicalizeVLLMLocal moves a vLLM sample's local prefix-cache hits from
 // "host" to "gpu". Files written between the sampler unification and vLLM's
 // Derive emitting "gpu" booked them under host, which is sglang's DRAM tier;
-// read-time translation keeps those files rendering as GPU memory.
+// read-time translation keeps those files rendering as hbm.
 func (s *cacheMetricsSample) canonicalizeVLLMLocal() {
 	if s.Engine != vllmEngine.Name {
 		return
