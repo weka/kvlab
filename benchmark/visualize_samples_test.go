@@ -222,7 +222,7 @@ func TestGenerateVisualizationWithSGLangCacheMixSamples(t *testing.T) {
 	for _, want := range []string{
 		`"mix":`, `"adt":`,
 		`"bandOrder":["compute","gpu","host","storage"]`,
-		"MIX_HOST_COLOR", "MIX_BAND_STYLE", // generalized band styling present
+		"CACHE_TIERS", "bandStyle(", // generalized tier styling present
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("generated HTML missing %q", want)
@@ -251,18 +251,19 @@ func TestGenerateVisualizationMixedVLLMAndSGLang(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(b)
-	if !strings.Contains(html, `"bandOrder":["compute","host","external"]`) {
+	if !strings.Contains(html, `"bandOrder":["compute","gpu","external"]`) {
 		t.Errorf("missing vLLM arm's band order")
 	}
 	if !strings.Contains(html, `"bandOrder":["compute","gpu","host","storage"]`) {
 		t.Errorf("missing sglang arm's band order")
 	}
-	// The 3D fill reads each arm's hostEngine to place the host band.
-	if !strings.Contains(html, `"hostEngine":"vllm"`) {
-		t.Errorf("missing vLLM arm's hostEngine")
+	// Each arm carries its bands' tiers: vLLM local hits are GPU memory,
+	// sglang's host band is DRAM.
+	if !strings.Contains(html, `"bandTiers":{"compute":"compute","external":"external","gpu":"gpu"}`) {
+		t.Errorf("missing vLLM arm's bandTiers")
 	}
-	if !strings.Contains(html, `"hostEngine":"sglang"`) {
-		t.Errorf("missing sglang arm's hostEngine")
+	if !strings.Contains(html, `"bandTiers":{"compute":"compute","gpu":"gpu","host":"dram","storage":"storage"}`) {
+		t.Errorf("missing sglang arm's bandTiers")
 	}
 }
 

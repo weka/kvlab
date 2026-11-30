@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -703,58 +702,6 @@ func TestBuildSampleVizSeparatesEngineStreams(t *testing.T) {
 	})
 }
 
-// The host band is vLLM's local GPU prefix-cache hits but sglang's DRAM tier;
-// the 3D fill tells them apart through seriesData.HostEngine.
-func TestHostBandEngine(t *testing.T) {
-	t0 := time.Unix(1000, 0)
-	smp := func(sec int, engine string, host int64) cacheMetricsSample {
-		return cacheMetricsSample{
-			TS: t0.Add(time.Duration(sec) * time.Second), Model: "m", Engine: engine,
-			Bands: map[string]int64{"host": host},
-		}
-	}
-	cases := []struct {
-		name    string
-		samples []cacheMetricsSample
-		want    string
-	}{
-		{"vllm only", []cacheMetricsSample{smp(0, "vllm", 0), smp(10, "vllm", 50)}, "vllm"},
-		{"sglang only", []cacheMetricsSample{smp(0, "sglang", 0), smp(10, "sglang", 50)}, "sglang"},
-		{"no host traffic", []cacheMetricsSample{smp(0, "vllm", 5), smp(10, "vllm", 5)}, ""},
-		{"larger host delta wins", []cacheMetricsSample{
-			smp(0, "vllm", 1000), smp(1, "sglang", 0),
-			smp(10, "vllm", 1010), smp(11, "sglang", 90),
-		}, "sglang"},
-		{"tie falls back to dram", []cacheMetricsSample{
-			smp(0, "vllm", 0), smp(1, "sglang", 0),
-			smp(10, "vllm", 40), smp(11, "sglang", 40),
-		}, ""},
-	}
-	for _, c := range cases {
-		if got := hostBandEngine(c.samples); got != c.want {
-			t.Errorf("%s: hostBandEngine = %q, want %q", c.name, got, c.want)
-		}
-	}
-}
-
-func TestVizMixCatSplitsHostByEngine(t *testing.T) {
-	src := vizTemplate.Tree.Root.String()
-	start := strings.Index(src, "function mixCat(")
-	if start < 0 {
-		t.Fatal("mixCat not found in the report template")
-	}
-	end := strings.Index(src[start:], "\n  }\n")
-	if end < 0 {
-		t.Fatal("end of mixCat not found")
-	}
-	if body := src[start : start+end]; !strings.Contains(body, `case "host": return hostEngine === "vllm" ? "hbm" : "dram";`) {
-		t.Errorf("mixCat must send host to hbm for vllm and to dram otherwise:\n%s", body)
-	}
-	if !strings.Contains(src, "mixCat(bd.n, armClass, s.hostEngine)") {
-		t.Error("the 3D fill must pass the arm's hostEngine to mixCat")
-	}
-}
-
 func TestBuildSampleVizEmpty(t *testing.T) {
 	mix, adt := buildSampleViz(nil)
 	if mix != nil || adt != nil {
@@ -817,8 +764,8 @@ func TestReadJSONLFileTranslatesLegacySampleRecords(t *testing.T) {
 	if v.Engine != "vllm" {
 		t.Errorf("engine = %q, want vllm", v.Engine)
 	}
-	if v.Bands["compute"] != 1000 || v.Bands["host"] != 200 || v.Bands["external"] != 40 {
-		t.Errorf("vllm legacy bands = %+v, want compute=1000 host=200 external=40", v.Bands)
+	if v.Bands["compute"] != 1000 || v.Bands["gpu"] != 200 || v.Bands["external"] != 40 {
+		t.Errorf("vllm legacy bands = %+v, want compute=1000 gpu=200 external=40", v.Bands)
 	}
 	if v.Resets != 2 || v.ActiveDatasetTokens != 5000 || v.ActiveSeries != 3 || v.EndpointsOK != 1 || v.EndpointsTotal != 1 {
 		t.Errorf("vllm legacy metadata lost in translation: %+v", v)
@@ -833,64 +780,5 @@ func TestReadJSONLFileTranslatesLegacySampleRecords(t *testing.T) {
 	}
 	if s.Resets != 1 || s.ActiveDatasetTokens != 6000 || s.ActiveSeries != 4 || s.EndpointsOK != 2 || s.EndpointsTotal != 2 {
 		t.Errorf("sglang legacy metadata lost in translation: %+v", s)
-	}
-}
-
-// ── Style table: external vs storage color collision ───────────────────────
-
-// TestMixBandStyleExternalStorageColorsDiffer is the regression test for the
-// flagged bug: MIX_BAND_STYLE used to define external_kv_transfer and
-// storage with the SAME color (#7C03EC), so a report comparing a vLLM arm
-// against an sglang arm rendered the two as visually identical bands even
-// though vLLM's "external" means "any KV connector" (not specifically WEKA
-// L3) and sglang's "storage" means WEKA L3 specifically. mixBandStyleJS is
-// the one shared Go string both the interactive and public report templates
-// embed verbatim, so asserting on it covers both.
-func TestMixBandStyleExternalStorageColorsDiffer(t *testing.T) {
-	color := func(constName string) string {
-		re := regexp.MustCompile(`const ` + constName + `\s*=\s*"(#[0-9a-fA-F]+)"`)
-		m := re.FindStringSubmatch(mixBandStyleJS)
-		if m == nil {
-			t.Fatalf("%s not found in mixBandStyleJS", constName)
-		}
-		return m[1]
-	}
-	storage := color("MIX_STORAGE_COLOR")
-	external := color("MIX_EXTERNAL_COLOR")
-	if storage != "#7C03EC" {
-		t.Errorf("MIX_STORAGE_COLOR = %s, want the documented #7C03EC (storage keeps its existing color)", storage)
-	}
-	if storage == external {
-		t.Errorf("MIX_STORAGE_COLOR and MIX_EXTERNAL_COLOR collide at %s — vLLM's external band and "+
-			"sglang's storage band would render identically on a merged chart", storage)
-	}
-	// Both band entries must actually reference their own dedicated color
-	// constant (not fall back to a shared/default one).
-	if !strings.Contains(mixBandStyleJS, `storage:  { color: MIX_STORAGE_COLOR`) {
-		t.Error("storage band style does not reference MIX_STORAGE_COLOR")
-	}
-	if !strings.Contains(mixBandStyleJS, `external: { color: MIX_EXTERNAL_COLOR`) {
-		t.Error("external band style does not reference MIX_EXTERNAL_COLOR")
-	}
-}
-
-// TestVizMixCatKnowsCanonicalBands guards the 3D cache-mix fill against band
-// names it does not map: an unmapped name falls through to "compute", which
-// would draw GPU radix hits and KV-connector hits as recomputation.
-func TestVizMixCatKnowsCanonicalBands(t *testing.T) {
-	src := vizTemplate.Tree.Root.String()
-	start := strings.Index(src, "function mixCat(")
-	if start < 0 {
-		t.Fatal("mixCat not found in the report template")
-	}
-	end := strings.Index(src[start:], "\n  }\n")
-	if end < 0 {
-		t.Fatal("end of mixCat not found")
-	}
-	body := src[start : start+end]
-	for _, band := range canonicalBandOrder {
-		if !strings.Contains(body, `"`+band+`"`) {
-			t.Errorf("mixCat has no case for canonical band %q", band)
-		}
 	}
 }

@@ -28,7 +28,7 @@ package benchmark
 // split/join (never String.prototype.replace with a string replacement --
 // arm labels and JSON payloads can contain "$", which replace's special
 // sequences would corrupt).
-const publicReportTemplateHTML = `<!DOCTYPE html>
+var publicReportTemplateHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -422,7 +422,7 @@ function drawCacheMix() {
       let y = yTop + bandH - stackH;
       (seg.bands || []).forEach(b => {
         if (b.v <= 0) return;
-        const style = MIX_BAND_STYLE[b.n] || { color: MIX_COMPUTE_COLOR, alpha: MIX_FILL_ALPHA };
+        const style = bandStyle(s, b.n);
         const h = stackH * (b.v / total);
         ctx.globalAlpha = style.alpha;
         ctx.fillStyle = style.color;
@@ -836,7 +836,7 @@ canvas.addEventListener("mousemove", e => {
       const total = mixSegTotal(seg);
       const pct = v => total > 0 ? " (" + (100 * v / total).toFixed(0) + "%)" : "";
       (seg.bands || []).forEach(b => {
-        const style = MIX_BAND_STYLE[b.n] || { color: MIX_COMPUTE_COLOR, label: b.n };
+        const style = bandStyle(mixHover.band.s, b.n);
         lines.push("<span style='color:" + style.color + "'>" + style.label + ": " + fmtTokens(b.v) + pct(b.v) + "</span>");
       });
     }

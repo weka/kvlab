@@ -75,7 +75,7 @@ const (
 
 // canonicalBandOrder fixes the global, engine-independent display/diffing
 // order for cache-source bands. Both engines' Derive functions emit a subset
-// of these keys (vLLM: compute/host/external; sglang: compute/gpu/host/
+// of these keys (vLLM: compute/gpu/external; sglang: compute/gpu/host/
 // storage) into one cacheMetricsSample.Bands map, so a report comparing both
 // can iterate this one fixed list instead of needing to know which engine
 // produced which sample.
@@ -115,7 +115,7 @@ type cacheEngine struct {
 	Parse func(r io.Reader) (map[string]float64, error)
 	// Bands lists the canonical band names (a subset of canonicalBandOrder)
 	// this engine's Derive actually populates, in display order — vLLM:
-	// ["compute","host","external"]; sglang: ["compute","gpu","host","storage"].
+	// ["compute","gpu","external"]; sglang: ["compute","gpu","host","storage"].
 	Bands []string
 	// Derive projects one interval's accumulated raw per-label totals (the
 	// fold accumulator's own label vocabulary, NOT canonical band names) onto
@@ -611,6 +611,20 @@ type cacheMetricsSample struct {
 	EndpointsTotal int `json:"endpoints_total"`
 }
 
+// canonicalizeVLLMLocal moves a vLLM sample's local prefix-cache hits from
+// "host" to "gpu". Files written between the sampler unification and vLLM's
+// Derive emitting "gpu" booked them under host, which is sglang's DRAM tier;
+// read-time translation keeps those files rendering as GPU memory.
+func (s *cacheMetricsSample) canonicalizeVLLMLocal() {
+	if s.Engine != vllmEngine.Name {
+		return
+	}
+	if v, ok := s.Bands["host"]; ok {
+		delete(s.Bands, "host")
+		s.Bands["gpu"] += v
+	}
+}
+
 // ── Legacy on-disk shapes (read-time translation only) ──────────────────────
 //
 // Real cluster runs already produced files with the OLD per-engine record
@@ -636,7 +650,7 @@ type legacyVLLMMetricsSample struct {
 }
 
 // toUnified maps a legacy vLLM sample onto the unified shape: local_compute
-// -> compute, local_cache_hit -> host, external_kv_transfer -> external (see
+// -> compute, local_cache_hit -> gpu, external_kv_transfer -> external (see
 // vllmEngine.Derive for why these particular bands).
 func (l legacyVLLMMetricsSample) toUnified() cacheMetricsSample {
 	return cacheMetricsSample{
@@ -646,7 +660,7 @@ func (l legacyVLLMMetricsSample) toUnified() cacheMetricsSample {
 		Engine:     vllmEngine.Name,
 		Bands: map[string]int64{
 			"compute":  l.Sources.Compute,
-			"host":     l.Sources.LocalCache,
+			"gpu":      l.Sources.LocalCache,
 			"external": l.Sources.ExternalCache,
 		},
 		Resets:              l.Resets,
@@ -732,7 +746,7 @@ type vizAdtPoint struct {
 // how buildSampleViz and generateVisualization learn a series' band set
 // without needing to know which engine produced it (an engine's Derive always
 // sets all of its own bands, even when a value is 0, so this reliably
-// recovers e.g. ["compute","host","external"] for a vLLM series and
+// recovers e.g. ["compute","gpu","external"] for a vLLM series and
 // ["compute","gpu","host","storage"] for an sglang one).
 func sampleBandNames(samples []cacheMetricsSample) []string {
 	present := map[string]bool{}
@@ -748,41 +762,6 @@ func sampleBandNames(samples []cacheMetricsSample) []string {
 		}
 	}
 	return out
-}
-
-// hostBandEngine names the engine whose samples contributed the most "host"
-// tokens: the host band is vLLM's local GPU prefix-cache hits but sglang's
-// HiCache L2 (CPU DRAM), and buildSampleViz sums the engines' bands, so a
-// series that mixes engines gets the one whose host traffic dominates. Ties
-// and a series with no host traffic return "" (the DRAM reading).
-func hostBandEngine(samples []cacheMetricsSample) string {
-	sorted := make([]cacheMetricsSample, len(samples))
-	copy(sorted, samples)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].TS.Before(sorted[j].TS) })
-	type streamKey struct{ model, engine string }
-	last := map[streamKey]int64{}
-	tokens := map[string]int64{}
-	for _, smp := range sorted {
-		key := streamKey{smp.Model, smp.Engine}
-		v := smp.Bands["host"]
-		if prev, seen := last[key]; seen && v > prev {
-			tokens[smp.Engine] += v - prev
-		}
-		last[key] = v
-	}
-	best, bestTok, tie := "", int64(0), false
-	for eng, tok := range tokens {
-		switch {
-		case tok > bestTok:
-			best, bestTok, tie = eng, tok, false
-		case tok == bestTok:
-			tie = true
-		}
-	}
-	if tie {
-		return ""
-	}
-	return best
 }
 
 // buildSampleViz converts raw cumulative cache-metrics samples into
@@ -886,45 +865,3 @@ func buildSampleViz(samples []cacheMetricsSample) (mix []vizSampleSegment, adt [
 	}
 	return mix, adt
 }
-
-// mixBandStyleJS is the shared cache-mix color/label/alpha JS block embedded
-// verbatim in both the interactive report (visualize.go's vizTemplate) and
-// the public export template (visualize_public.go's publicReportTemplateHTML)
-// — kept as ONE Go string so the two can never drift out of lockstep, which
-// is exactly how external_kv_transfer and storage ended up sharing one color
-// (#7C03EC) before this unification: two independently-maintained copies of
-// the same table.
-//
-// external gets its OWN color, distinct from storage's #7C03EC: vLLM's
-// "external" band (external_kv_transfer) means "any KV connector" per the
-// vLLM fork's own source comments, not specifically WEKA L3, so a report
-// comparing a vLLM arm against an sglang arm must not render the two as the
-// same color.
-const mixBandStyleJS = `const MIX_COMPUTE_COLOR = "#c0504d"; // compute: muted red (not the #FF6B6B error red)
-const MIX_GPU_COLOR = "#756a99";
-// host is sglang-only (CPU/DRAM HiCache L2). It reuses the DRAM arm's cyan
-// since it is the DRAM tier, and sits clearly apart from the compute/gpu/
-// storage colors and from GPU_VARIANTS' green family.
-const MIX_HOST_COLOR = "#4fb3bf";
-const MIX_STORAGE_COLOR = "#7C03EC";
-const MIX_EXTERNAL_COLOR = "#E8A33D";
-const ADT_LINE_COLOR = "#F2F2EB";
-const MIX_BAND_H = 64;
-// Band fills sit on a solid-black backdrop; slightly translucent so the
-// (muted) band mass sits visually behind the latency lines — the plot reads
-// first, the band second.
-const MIX_FILL_ALPHA = 0.78;
-// MIX_BAND_STYLE maps a canonical band name (see canonicalBandOrder in
-// cache_metrics.go) to its report color, legend/tooltip label, and fill
-// alpha, so the drawing and tooltip code can iterate any series' seg.bands
-// without knowing ahead of time whether it's a vLLM or sglang series. storage
-// and external are each that series' single vivid class, so both render
-// near-opaque (alpha 0.95) rather than the muted alpha the other bands use.
-const MIX_BAND_STYLE = {
-  compute:  { color: MIX_COMPUTE_COLOR,  label: "compute",            alpha: MIX_FILL_ALPHA },
-  gpu:      { color: MIX_GPU_COLOR,      label: "device",             alpha: MIX_FILL_ALPHA },
-  host:     { color: MIX_HOST_COLOR,     label: "host",               alpha: MIX_FILL_ALPHA },
-  storage:  { color: MIX_STORAGE_COLOR,  label: "storage",            alpha: 0.95 },
-  external: { color: MIX_EXTERNAL_COLOR, label: "external connector", alpha: 0.95 },
-};
-`

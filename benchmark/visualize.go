@@ -209,10 +209,10 @@ type seriesData struct {
 	// legend to render for this series without guessing from Mix's shape.
 	// Omitted when Mix is empty.
 	BandOrder []string `json:"bandOrder,omitempty"`
-	// HostEngine is the engine that dominates Mix's host band (see
-	// hostBandEngine); the 3D fill reads it to tell vLLM's local GPU
-	// prefix-cache hits from sglang's DRAM tier. Omitted when no engine does.
-	HostEngine string `json:"hostEngine,omitempty"`
+	// BandTiers maps each of BandOrder's bands to the cache tier it draws as
+	// (seriesBandTiers in cache_tiers.go): the connector band takes the
+	// connector this arm's name records. Omitted when Mix is empty.
+	BandTiers map[string]string `json:"bandTiers,omitempty"`
 	// Conc is the request concurrency this arm ran at, taken from its
 	// run_params header. 0 for a file written before run_params existed (or a
 	// hill-climber run that never pinned one), in which case the report falls
@@ -420,13 +420,11 @@ func renderVisualization(dir string, concurrency int, keepFileNames bool, maxEla
 		var mix []vizSampleSegment
 		var adt []vizAdtPoint
 		var bandOrder []string
-		var hostEngine string
 		if len(samples) > 0 {
 			mix, adt = buildSampleViz(samples)
 			bandOrder = sampleBandNames(samples)
-			hostEngine = hostBandEngine(samples)
 		}
-		sd := seriesData{Name: name, T0: t0, Records: vr, Mix: mix, Adt: adt, BandOrder: bandOrder, HostEngine: hostEngine, GuidTable: guidTable}
+		sd := seriesData{Name: name, T0: t0, Records: vr, Mix: mix, Adt: adt, BandOrder: bandOrder, BandTiers: seriesBandTiers(name, bandOrder), GuidTable: guidTable}
 		if hasParams {
 			sd.Conc = params.effectiveConcurrency()
 			sd.Params = buildVizRunParams(params)
@@ -631,6 +629,7 @@ func readJSONLContents(path string) (jsonlContents, error) {
 			if err := json.Unmarshal(sc.Bytes(), &s); err != nil {
 				continue
 			}
+			s.canonicalizeVLLMLocal()
 			samples = append(samples, s)
 		case legacyRecordTypeVLLMMetricsSample:
 			var s legacyVLLMMetricsSample
@@ -2228,24 +2227,13 @@ function tickStats(tickTime) {
   return out;
 }
 
-// --- Cache-mix overlay (vLLM prompt-source metrics samples) ---
+// --- Cache-mix overlay (engine prompt-source metrics samples) ---
 // Per-minute source mix rendered as one horizontal band per sampled series,
-// stacked from the top of the plot area at 30% opacity. Colors are constant:
-// compute=red, local prefix cache=green, external KV transfer=purple. The
+// stacked from the top of the plot area. Each band draws as its cache tier
+// (series.bandTiers, styled by CACHE_TIERS — see cache_tiers.go), the same
+// lookup the tooltip, legend, public export and 3D fill use. The
 // active-dataset token line is drawn inside each band against a shared scale.
-// Neutral-first source triad on the black band backdrop, mapped to the
-// official brand: external KV = #7C03EC primary purple (THE accent — the
-// one vivid element in the report), local cache = dimmed #C79FF1 family
-// (calm dominant mass), compute = dimmed #FF8569 warning orange (the cost
-// signal). Passes lightness/CVD/contrast checks on #000; the two muted
-// fills sit below the chroma floor by design.
 ` + mixBandStyleJS + `
-// MIX_LEGEND_ORDER fixes the swatch order when building the shared Cache Mix
-// legend (drawn once for the whole report, not per series — see the
-// showCacheMix construction below), which only shows swatches for bands that
-// at least one visible series actually carries. Mirrors canonicalBandOrder
-// (cache_metrics.go).
-const MIX_LEGEND_ORDER = ["compute", "gpu", "host", "storage", "external"];
 
 // DOM-free helpers (fmtTokens/mixAt/adtAt/mixTotalMax/mixStackHeight/
 // mixRate/placeTooltip): unit-tested under node by
@@ -2812,8 +2800,8 @@ function drawCacheMix() {
     // band, in the order the sample's own band set carries them (see
     // canonicalBandOrder/sampleBandNames in cache_metrics.go). The muted
     // fills stay translucent; each series' one vivid class (storage /
-    // external) renders near-opaque so it keeps its punch — see
-    // MIX_BAND_STYLE.
+    // connector) renders near-opaque so it keeps its punch — see
+    // cacheTiers in cache_tiers.go.
     (s.mix || []).forEach(seg => {
       if (seg.t1 < viewTMin || seg.t0 > viewTMax) return;
       const total = mixSegTotal(seg);
@@ -2823,7 +2811,7 @@ function drawCacheMix() {
       let y = yTop + bandH - stackH;
       (seg.bands || []).forEach(b => {
         if (b.v <= 0) return;
-        const style = MIX_BAND_STYLE[b.n] || { color: MIX_COMPUTE_COLOR, alpha: MIX_FILL_ALPHA };
+        const style = bandStyle(s, b.n);
         const h = stackH * (b.v / total);
         ctx.globalAlpha = style.alpha;
         ctx.fillStyle = style.color;
@@ -3274,7 +3262,7 @@ function mixTooltipHTML(s, t) {
     const total = mixSegTotal(seg);
     const pct = v => total > 0 ? " (" + (100 * v / total).toFixed(0) + "%)" : "";
     (seg.bands || []).forEach(b => {
-      const style = MIX_BAND_STYLE[b.n] || { color: MIX_COMPUTE_COLOR, label: b.n };
+      const style = bandStyle(s, b.n);
       lines.push("<span style='color:" + style.color + "'>" + style.label + ": " + fmtTokens(b.v) + pct(b.v) + "</span>");
     });
     lines.push("<span style='color:#8a9096'>ingest: " + fmtTokens(mixRate(seg)) + " tok/s (" +
@@ -3565,22 +3553,17 @@ const CACHE_MIX_DEFAULT_MAX_SERIES = 4;
 function cacheMixDefaultOn(seriesCount) { return seriesCount <= CACHE_MIX_DEFAULT_MAX_SERIES; }
 if (HAS_CACHE_MIX) {
   const lbl = document.createElement("label");
-  // Swatches cover the UNION of band names actually present across DATA
-  // (each series carries its own bandOrder — a subset of canonicalBandOrder,
-  // see sampleBandNames in cache_metrics.go), so a vLLM-only report shows 3,
-  // an sglang-only report shows 4, and a mixed comparison shows both
-  // engines' bands.
-  const presentBands = new Set();
-  DATA.forEach(s => (s.bandOrder || []).forEach(n => presentBands.add(n)));
+  // Swatches cover the UNION of tiers the series draw (seriesTiers), so a
+  // weka-vs-Mooncake comparison shows both connectors and an sglang arm adds
+  // its DRAM and storage tiers.
   let swatches = "";
-  MIX_LEGEND_ORDER.forEach(n => {
-    if (!presentBands.has(n)) return;
-    const style = MIX_BAND_STYLE[n];
+  seriesTiers(DATA).forEach(k => {
+    const style = CACHE_TIERS[k];
     swatches += '<span style="color:' + style.color + '">&#9632;</span>' + style.label + " ";
   });
   lbl.innerHTML = '<input type="checkbox" id="showCacheMix"> ' +
     '<span class="help-label" id="hlpCacheMix" tabindex="0" aria-describedby="helpTip" ' +
-    'data-tip="Where prompt tokens came from: recompute, local cache/device, host, or external/storage.">Cache Mix</span> ' +
+    'data-tip="Where prompt tokens came from: compute, GPU memory, DRAM, storage, or the KV connector the arm ran (weka, Mooncake, DRAM offload).">Cache Mix</span> ' +
     swatches +
     '<span style="color:' + ADT_LINE_COLOR + '">&#8213;</span>active dataset (tokens)';
   document.querySelector(".controls").appendChild(lbl);
@@ -4513,6 +4496,7 @@ function buildPublicReportHtml(resolutionMs) {
     // segment -- the decoder on the public template's side zips them back
     // together using bandOrder below.
     bandOrder: a.s.bandOrder || [],
+    bandTiers: a.s.bandTiers || {},
     mix: a.mix.map(m => [m.t0, m.t1].concat((m.bands || []).map(b => b.v))),
     adt: a.adt.map(p => [p.t, p.v, p.s]),
     cum: a.cum.map(p => [p.t, p.cumIn, p.cumOut]),
@@ -4520,7 +4504,7 @@ function buildPublicReportHtml(resolutionMs) {
 
   const map = {
     "@@PUB_CACHEMIX_CHECKBOX@@": hasCacheMix
-      ? '<label><input type="checkbox" id="showCacheMix"> <span class="help-label" data-tip="Where prompt tokens came from: recompute, local cache/device, host, or external/storage.">Cache Mix</span></label>'
+      ? '<label><input type="checkbox" id="showCacheMix"> <span class="help-label" data-tip="Where prompt tokens came from: compute, GPU memory, DRAM, storage, or the KV connector the arm ran (weka, Mooncake, DRAM offload).">Cache Mix</span></label>'
       : "",
     "@@PUB_SUMMARY_LABEL@@": pubEsc("full run (" + formatTickLabel(Math.round(runLengthSec)) + ")"),
     "@@PUB_HASRATIOS_CLASS@@": baselineIdx >= 0 ? ' class="has-ratios"' : "",
@@ -4625,22 +4609,15 @@ const V3 = (() => {
   const BINS = 240, CAM = 4;
   const TTFT_MAX = 20000;   // ms: dots are fully red at and above this
   const LINE_DOT_EVERY = 6;  // one TTFT dot per this many bins (~40 per arm)
-  // Cache-mix fill: input tokens by source, stacked bottom to top. Colours are
-  // the arm colours of the tier (hbm green, dram cyan, weka purple);
-  // compute is the report's compute red. An arm's external tier takes its own class's colour, the way
-  // series colours are assigned from the arm name.
-  const MIX_CATS = ["compute", "hbm", "dram", "weka"];
-  const MIX_CAT_COLOR = { compute: MIX_COMPUTE_COLOR, hbm: GPU_VARIANTS[0], dram: DRAM_VARIANTS[0], weka: WEKA_VARIANTS[0] };
-  const MIX_CAT_LABEL = { compute: "compute", hbm: "GPU cache (hbm)", dram: "DRAM", weka: "weka" };
-  // The host band is sglang's DRAM tier but vLLM's local GPU prefix-cache hits.
-  function mixCat(band, armClass, hostEngine) {
-    switch (band) {
-      case "compute": return "compute";
-      case "gpu": return "hbm";
-      case "host": return hostEngine === "vllm" ? "hbm" : "dram";
-      case "external": case "storage": return armClass === "dram" ? "dram" : "weka";
-    }
-    return "compute";
+  // Cache-mix fill: input tokens by cache tier, stacked bottom to top, in
+  // the tiers' CACHE_TIERS colours and labels (the Metrics band's lookup).
+  // MIX_CATS holds only the tiers some arm draws, so the legend lists those.
+  const MIX_CATS = seriesTiers(DATA).length ? seriesTiers(DATA) : ["compute"];
+  const MIX_CAT_COLOR = {}, MIX_CAT_LABEL = {};
+  MIX_CATS.forEach(c => { MIX_CAT_COLOR[c] = CACHE_TIERS[c].color; MIX_CAT_LABEL[c] = CACHE_TIERS[c].label; });
+  function mixCat(s, band) {
+    const k = bandTierKey(s, band);
+    return MIX_CAT_COLOR[k] ? k : "compute";
   }
   const VIEWS = { iso: [-0.62, 0.38], front: [0, 0], top: [0, Math.PI / 2 - 0.001], side: [-Math.PI / 2, 0] };
   let yaw = VIEWS.iso[0], pitch = VIEWS.iso[1], zoom = 1;
@@ -4734,7 +4711,6 @@ const V3 = (() => {
     // Cache mix per bin: band tokens of the overlapping sample intervals, pro
     // rata by overlap, smoothed like Y, then normalised to fractions. A bin no
     // sample covers carries the previous bin's mix.
-    const armClass = classifyAlias(getAlias(s.name));
     const mixTok = {}; MIX_CATS.forEach(c => { mixTok[c] = new Float64Array(BINS); });
     const segs = s.mix || [];
     for (const m of segs) {
@@ -4743,7 +4719,7 @@ const V3 = (() => {
         const a = Math.max(m.t0, t0 + b * bw), c2 = Math.min(m.t1, t0 + (b + 1) * bw);
         if (c2 <= a) continue;
         const f = (c2 - a) / span;
-        (m.bands || []).forEach(bd => { mixTok[mixCat(bd.n, armClass, s.hostEngine)][b] += (bd.v || 0) * f; });
+        (m.bands || []).forEach(bd => { mixTok[mixCat(s, bd.n)][b] += (bd.v || 0) * f; });
       }
     }
     MIX_CATS.forEach(c => smooth(mixTok[c]));
@@ -5079,6 +5055,9 @@ const V3 = (() => {
     show(on) { if (on && !built) init(); shown = on; host.style.display = on ? "block" : "none"; if (on) resize(); },
     resize() { if (shown) resize(); },
     redraw() { if (shown) draw(); },
+    // The fill's tier set and lookup, for tests: what tier, colour and label
+    // an arm's band fills as.
+    tiers: { cats: MIX_CATS, color: MIX_CAT_COLOR, label: MIX_CAT_LABEL, of: mixCat },
   };
 })();
 

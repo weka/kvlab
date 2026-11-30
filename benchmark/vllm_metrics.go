@@ -21,13 +21,12 @@ package benchmark
 // labels (model_name, engine index).
 //
 // vllmEngine.Derive projects those three source labels onto the canonical
-// band set: local_compute -> compute (direct), local_cache_hit -> host (vLLM
-// doesn't distinguish GPU-resident vs CPU-resident local cache, so "host" is
-// the least-surprising catch-all), external_kv_transfer -> external (NOT
-// "storage" — vLLM's external_kv_transfer means "any KV connector" per the
-// vLLM fork's own source comments, not specifically WEKA/L3, so it must
-// render in a different color from sglang's "storage" band on a merged
-// chart — see mixBandStyleJS).
+// band set: local_compute -> compute, local_cache_hit -> gpu (vLLM's local
+// prefix cache lives in GPU memory; a CPU offload tier is a KV connector and
+// counts as external_kv_transfer), external_kv_transfer -> external (NOT
+// "storage": it means "any KV connector", weka, Mooncake or the CPU offload
+// connector alike; the report names the connector from the arm, see
+// cache_tiers.go).
 
 import (
 	"bufio"
@@ -103,11 +102,11 @@ var vllmEngine = cacheEngine{
 	FamilyHint:  vllmPromptTokensBySourceFamily,
 	FlagHint:    "type=openai_vllm",
 	Parse:       parsePromptTokensBySource,
-	Bands:       []string{"compute", "host", "external"},
+	Bands:       []string{"compute", "gpu", "external"},
 	Derive: func(totals map[string]float64) map[string]float64 {
 		return map[string]float64{
 			"compute":  totals["local_compute"],
-			"host":     totals["local_cache_hit"],
+			"gpu":      totals["local_cache_hit"],
 			"external": totals["external_kv_transfer"],
 		}
 	},

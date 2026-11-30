@@ -79,7 +79,7 @@ func TestVLLMEngineDerive(t *testing.T) {
 		"local_cache_hit":      300,
 		"external_kv_transfer": 42,
 	})
-	want := map[string]float64{"compute": 500, "host": 300, "external": 42}
+	want := map[string]float64{"compute": 500, "gpu": 300, "external": 42}
 	for k, w := range want {
 		if got[k] != w {
 			t.Errorf("band %q = %v, want %v (got %+v)", k, got[k], w, got)
