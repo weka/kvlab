@@ -88,6 +88,26 @@ JSONL file; see [docs/replay.md](docs/replay.md#where-the-replay-file-comes-from
 Session selection, think-time modes and file format are in the same document.
 Other flags and run modes: [docs/detailed-modes-of-benchmark.md](docs/detailed-modes-of-benchmark.md).
 
+### Sizing a P/D reject cap offline
+
+`kvlab replay analyze` estimates how a decode-first reject cap splits load: a
+decode node serves a request only if its uncached tail is at most the cap, and
+rejects the rest to the prefill pool. The cached prefix of a conversation turn
+is the previous turn's prompt aligned down to `--chunk` (outputs are not
+stored); a first turn is cold.
+
+```
+kvlab replay analyze --reject-cap 16k,32k,64k,128k --chunk 1024 [--realtime] [--bucket 5m] [--gpu-hit-model none|frac=F] [--json]
+    [--router-replay-file /kvlab/replay.jsonl] [--request-data <--save-request-data dir or .jsonl>] [--max-elapsed 35m]
+```
+
+It reports, overall and per time bucket, the share of requests over each cap,
+their share of uncached tokens, cold first turns, and a log2 histogram of tail
+lengths. A replay file is bucketed on its captured timestamps, or with
+`--realtime` on a simulated real-time run (`--series` slots). Request data is
+bucketed on `start_time`; its prompt is `input_tokens + cached_tokens`
+(`--prompt-tokens uncached` reads `input_tokens` alone).
+
 ### Downloading captures
 
 Captures are published as scratch images holding just `/replay.jsonl`, tagged

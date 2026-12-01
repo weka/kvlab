@@ -24,7 +24,7 @@ func TestBuildDatasetSessionThinkPacing(t *testing.T) {
 		},
 	}
 	d := BuildDatasetSession(s, 2)
-	want := []DatasetRequest{{0, 2000, 100}, {2500, 6500, 50}, {12000, 14000, 300}}
+	want := []DatasetRequest{{0, 2000, 100, 0, 0}, {2500, 6500, 50, 1, 0}, {12000, 14000, 300, 0, 1}}
 	if len(d.Requests) != len(want) {
 		t.Fatalf("requests = %+v", d.Requests)
 	}

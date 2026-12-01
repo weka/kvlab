@@ -44,12 +44,14 @@ type RouterAnalyzeDatasetCommand struct {
 }
 
 type datasetLightRequest struct {
-	RequestID   uint64 `json:"request_id"`
-	Ts          string `json:"ts"`
-	InputTokens int    `json:"input_tokens"`
-	TotalMs     int64  `json:"total_ms"`
-	ThinkMs     *int64 `json:"think_ms,omitempty"`
-	ThinkRef    string `json:"think_ref,omitempty"`
+	RequestID    uint64 `json:"request_id"`
+	Ts           string `json:"ts"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	MaxTokens    int    `json:"max_tokens"`
+	TotalMs      int64  `json:"total_ms"`
+	ThinkMs      *int64 `json:"think_ms,omitempty"`
+	ThinkRef     string `json:"think_ref,omitempty"`
 }
 
 type datasetLightSession struct {
@@ -68,7 +70,7 @@ func (l *datasetLightSession) toReplay() *benchmark.RouterReplaySession {
 		s.Instances[i].ParentSpawnRequestID = in.ParentSpawnRequestID
 		rs := make([]benchmark.RouterReplayRequest, len(in.Requests))
 		for j, r := range in.Requests {
-			rs[j] = benchmark.RouterReplayRequest{RequestID: r.RequestID, Ts: r.Ts, InputTokens: r.InputTokens, TotalMs: r.TotalMs, ThinkMs: r.ThinkMs, ThinkRef: r.ThinkRef}
+			rs[j] = benchmark.RouterReplayRequest{RequestID: r.RequestID, Ts: r.Ts, InputTokens: r.InputTokens, OutputTokens: r.OutputTokens, MaxTokens: r.MaxTokens, TotalMs: r.TotalMs, ThinkMs: r.ThinkMs, ThinkRef: r.ThinkRef}
 		}
 		s.Instances[i].Requests = rs
 	}
@@ -78,9 +80,52 @@ func (l *datasetLightSession) toReplay() *benchmark.RouterReplaySession {
 // loadDatasetSessions parses the replay file in parallel, keeping only each
 // session's timeline, in file order.
 func loadDatasetSessions(path string, respScale, tokenScale float64) ([]benchmark.DatasetSession, error) {
-	f, err := os.Open(path)
+	var (
+		mu     sync.Mutex
+		out    = map[int]benchmark.DatasetSession{}
+		thinks int
+	)
+	n, err := parseLightSessions(path, func(idx int, l *datasetLightSession) {
+		withThink := 0
+		for _, in := range l.Instances {
+			for _, r := range in.Requests {
+				if r.ThinkMs != nil {
+					withThink++
+				}
+			}
+		}
+		ds := benchmark.BuildDatasetSession(l.toReplay(), respScale)
+		if tokenScale != 1 {
+			for k := range ds.Requests {
+				ds.Requests[k].Prompt = int64(math.Round(float64(ds.Requests[k].Prompt) * tokenScale))
+			}
+			ds.PromptMsArea *= tokenScale
+		}
+		mu.Lock()
+		out[idx] = ds
+		thinks += withThink
+		mu.Unlock()
+	})
 	if err != nil {
 		return nil, err
+	}
+	if thinks == 0 {
+		return nil, fmt.Errorf("%s has no think_ms: real-time think pacing cannot be modelled (regenerate it with 'kvlab router replay-prepare')", path)
+	}
+	sessions := make([]benchmark.DatasetSession, n)
+	for i := range n {
+		sessions[i] = out[i]
+	}
+	return sessions, nil
+}
+
+// parseLightSessions decodes every session line of a replay file into its
+// timeline-only form on all CPUs, calling fn (concurrently) with the line's
+// 0-based session index. It returns the session count.
+func parseLightSessions(path string, fn func(idx int, l *datasetLightSession)) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
 	}
 	defer f.Close()
 	type job struct {
@@ -89,11 +134,9 @@ func loadDatasetSessions(path string, respScale, tokenScale float64) ([]benchmar
 	}
 	jobs := make(chan job, runtime.NumCPU()*2)
 	var (
-		mu     sync.Mutex
-		out    = map[int]benchmark.DatasetSession{}
-		bad    error
-		wg     sync.WaitGroup
-		thinks int
+		mu  sync.Mutex
+		bad error
+		wg  sync.WaitGroup
 	)
 	for range runtime.NumCPU() {
 		wg.Add(1)
@@ -107,25 +150,7 @@ func loadDatasetSessions(path string, respScale, tokenScale float64) ([]benchmar
 					mu.Unlock()
 					continue
 				}
-				withThink := 0
-				for _, in := range l.Instances {
-					for _, r := range in.Requests {
-						if r.ThinkMs != nil {
-							withThink++
-						}
-					}
-				}
-				ds := benchmark.BuildDatasetSession(l.toReplay(), respScale)
-				if tokenScale != 1 {
-					for k := range ds.Requests {
-						ds.Requests[k].Prompt = int64(math.Round(float64(ds.Requests[k].Prompt) * tokenScale))
-					}
-					ds.PromptMsArea *= tokenScale
-				}
-				mu.Lock()
-				out[j.idx] = ds
-				thinks += withThink
-				mu.Unlock()
+				fn(j.idx, &l)
 			}
 		}()
 	}
@@ -144,22 +169,15 @@ func loadDatasetSessions(path string, respScale, tokenScale float64) ([]benchmar
 		if rerr != nil {
 			close(jobs)
 			wg.Wait()
-			return nil, rerr
+			return 0, rerr
 		}
 	}
 	close(jobs)
 	wg.Wait()
 	if bad != nil {
-		return nil, bad
+		return 0, bad
 	}
-	if thinks == 0 {
-		return nil, fmt.Errorf("%s has no think_ms: real-time think pacing cannot be modelled (regenerate it with 'kvlab router replay-prepare')", path)
-	}
-	sessions := make([]benchmark.DatasetSession, idx)
-	for i := range idx {
-		sessions[i] = out[i]
-	}
-	return sessions, nil
+	return idx, nil
 }
 
 func parseSpan(name, v string) (time.Duration, error) {

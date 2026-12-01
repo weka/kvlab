@@ -22,6 +22,9 @@ import (
 type DatasetRequest struct {
 	StartMs, EndMs int64
 	Prompt         int64
+	// Inst and Turn locate the request in the replay session: its instance's
+	// index and its 0-based position within that instance.
+	Inst, Turn int
 }
 
 // DatasetSession is a session as real-time think pacing would play it with a
@@ -124,7 +127,7 @@ func BuildDatasetSession(s *RouterReplaySession, respScale float64) DatasetSessi
 		for j := range s.Instances[i].Requests {
 			visit(i, j)
 			r := &s.Instances[i].Requests[j]
-			out.Requests = append(out.Requests, DatasetRequest{StartMs: start[i][j], EndMs: end[i][j], Prompt: int64(r.InputTokens)})
+			out.Requests = append(out.Requests, DatasetRequest{StartMs: start[i][j], EndMs: end[i][j], Prompt: int64(r.InputTokens), Inst: i, Turn: j})
 			out.DurationMs = max(out.DurationMs, end[i][j])
 			out.BusyMs += end[i][j] - start[i][j]
 			if r.ThinkMs != nil && (r.ThinkRef == ThinkRefPrev || r.ThinkRef == ThinkRefSpawn) {
@@ -179,6 +182,9 @@ type DatasetSimConfig struct {
 	RetireMargin   float64
 	Horizon        time.Duration
 	SampleEvery    time.Duration
+	// OnStart, when set, is called as each request starts: s.Requests[k]
+	// starting at atMs on the simulated run's clock.
+	OnStart func(s *DatasetSession, k int, atMs int64)
 }
 
 // DatasetSample is the simulated state at one sample time.
@@ -396,6 +402,9 @@ func SimulateDataset(sessions []DatasetSession, cfg DatasetSimConfig) ([]Dataset
 				sl.tracked = r.Prompt
 			}
 			for sl.starts < len(sl.sess.Requests) && sl.sess.Requests[sl.starts].StartMs <= rel {
+				if cfg.OnStart != nil {
+					cfg.OnStart(sl.sess, sl.starts, sl.base+sl.sess.Requests[sl.starts].StartMs)
+				}
 				sl.starts++
 				inflight++
 				sl.inflight++
