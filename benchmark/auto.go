@@ -33,6 +33,7 @@ const hotGateFanoutMultiplier = 8
 type AutoBenchmarkConfig struct {
 	DocsDir                   string
 	DocsContent               string   // Pre-loaded documentation content (used instead of DocsDir when set)
+	CorpusASCII               bool     // rewrite the loaded corpus with NormalizeCorpusASCII before any prompt is cut from it
 	Model                     string   // single model (legacy); prefer Models
 	Models                    []string // multi-model; takes priority over Model
 	Question                  string
@@ -3691,6 +3692,9 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 		// Replay content is cut from this corpus, so it must be valid UTF-8
 		// itself: an invalid byte would reach the wire as U+FFFD.
 		fullDocs = strings.ToValidUTF8(fullDocs, "")
+		if cfg.CorpusASCII {
+			fullDocs = NormalizeCorpusASCII(fullDocs)
+		}
 		fmt.Printf("Documentation loaded (%d bytes). Starting auto benchmark...\n\n", len(fullDocs))
 	} else {
 		if !cfg.ReplayNoStamp && cfg.RunID == "" {

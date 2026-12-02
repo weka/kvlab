@@ -243,6 +243,7 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 	cfg := benchmark.AutoBenchmarkConfig{
 		DocsDir:                       autoDocsDir,
 		DocsContent:                   autoDocsContent,
+		CorpusASCII:                   flagOn(c.CorpusASCII),
 		Models:                        models,
 		Question:                      question,
 		Timeout:                       timeout,
@@ -639,6 +640,9 @@ func (c *BenchmarkThroughputCommand) Execute(args []string) error {
 		docsDir = "(embedded)"
 	} else {
 		return fmt.Errorf("--docs-dir is not yet supported for throughput benchmark; use embedded docs")
+	}
+	if flagOn(c.CorpusASCII) {
+		docsContent = benchmark.NormalizeCorpusASCII(docsContent)
 	}
 
 	if !config.Config.JSONOutput {
