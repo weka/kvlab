@@ -848,3 +848,59 @@ func TestLimitContextAndDropLateSystemRenderOnlyWhenSet(t *testing.T) {
 		}
 	}
 }
+
+// The mixed Anthropic/local deployment: Claude Code pointed at this router
+// sees both the translated local fleet (through --anthropic-api) and the
+// hosted Claude models (through a catch-all route with `using client`), and
+// one route credential set never leaks into the other. The chart must render
+// the translation flags on their own, and the string form and the structured
+// form of routes must reach ->translation the same either way.
+func TestRouterChartRendersAnthropicApi(t *testing.T) {
+	dir := t.TempDir()
+	vals := filepath.Join(dir, "values.yaml")
+	values := `router:
+  routes:
+    - patterns: [inkling]
+      endpoints: ["http://vllm:8000"]
+  default: "https://api.anthropic.com using client"
+  anthropicApi:
+    enabled: true
+    modelMap:
+      - "inkling=thinkingmachines/Inkling-2-Small"
+    thinking: request
+    thinkingKwargs: []
+    maxTokensCap: 8192
+`
+	if err := os.WriteFile(vals, []byte(values), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := renderRouter(t, "-f", vals)
+	for _, want := range []string{
+		`- "--anthropic-api"`,
+		`- "--anthropic-model-map=inkling=thinkingmachines/Inkling-2-Small"`,
+		`- "--anthropic-thinking=request"`,
+		// An explicitly empty thinkingKwargs list means "send none at all";
+		// the binary default must not sneak back in.
+		`- "--anthropic-thinking-kwarg="`,
+		`- "--anthropic-max-tokens-cap=8192"`,
+		`- "--default=https://api.anthropic.com using client"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered manifest missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// With translation off, none of the anthropicApi flags may be rendered; a
+// router without --anthropic-api must not be handed them by default.
+func TestRouterChartAnthropicApiOffByDefault(t *testing.T) {
+	out := renderRouter(t, "--set", "router.routes[0]=* => http://vllm:8000")
+	for _, flag := range []string{
+		"--anthropic-api", "--anthropic-model-map=", "--anthropic-thinking=",
+		"--anthropic-thinking-kwarg=", "--anthropic-max-tokens-cap=", "--anthropic-debug-dir=",
+	} {
+		if strings.Contains(out, flag) {
+			t.Errorf("flag %q rendered with Anthropic translation disabled:\n%s", flag, out)
+		}
+	}
+}

@@ -948,18 +948,48 @@ A translated request is handed to the ordinary routing handler as a
 retried, queued and measured exactly like native chat traffic. Off (the default),
 `/v1/messages` is proxied untranslated as before.
 
+A request whose model matches NO map rule is a **native Anthropic model**: it is
+forwarded to its route untranslated, headers and body as the client sent them,
+stream and all. That is what lets one router serve both a translated local fleet
+and the real Claude models — give the hosted API a `--route ... =>
+https://api.anthropic.com using client` (or make it `--default`), and it receives
+the caller's own key and a Messages body it actually understands. `GET
+/v1/models` merges both pools, following Anthropic's `has_more`/`last_id`
+pagination. A router-authored refusal on the native path (no route, nothing
+healthy, ...) is re-emitted in the Anthropic error envelope, so an Anthropic
+client never has to parse the dialect's own. With no map rules at all, every
+request is translated, which is the single-fleet case.
+
+```bash
+kvlab router serve \
+  --listen 127.0.0.1:8080 \
+  --route 'Inkling-2-Small => http://vllm-host:8000' \
+  --default 'https://api.anthropic.com using client' \
+  --anthropic-api --anthropic-model-map 'inkling=thinkingmachines/Inkling-2-Small'
+```
+
+The right side of the map rule is what routing sees, so the fleet route must
+match on that name — here, the backend's own id — not on the client's. (With
+`as <model>` on the route the fleet answers to the rewrite, so the route would
+match the client's name instead.)
+
 | Flag | Meaning |
 |---|---|
 | `--anthropic-api` | Turn the mode on: `POST /v1/messages` and `/v1/messages/count_tokens` (and `/<user>/v1/messages...` with `--user-prefix`) are translated. |
-| `--anthropic-model-map '<pattern>=<model>'` | Rewrite the client's model before routing. Pattern = comma-separated case-insensitive substrings or `*`; first match wins; repeatable. Claude Code sends a main and a small/fast model name — `'*=<backend model>'` maps both. Unmatched names go as sent (a route's `as <model>` or auto-model may still rewrite them; auto-model does not run on a single passive upstream, so map explicitly there). Responses echo the client's name. |
+| `--anthropic-model-map '<pattern>=<model>'` | The models to translate, rewritten to `<model>` before routing. Pattern = comma-separated case-insensitive substrings or `*`; first match wins; repeatable. Claude Code sends a main and a small/fast model name — `'*=<backend model>'` translates both. A name matching NO rule is a native Anthropic model, forwarded untranslated to its route. A map of `'*<backend model>'` combined with an Anthropic `--default` translates Claude traffic too, and the hosted API then receives chat-completions bodies it does not understand; point each Claude model at a route whose patterns exclude it, or leave the map off entirely when everything should translate. Responses echo the client's name. |
 | `--anthropic-thinking request\|always\|never` | When backend reasoning (`reasoning_content` / `reasoning`) is returned as `thinking` blocks. `request` (default): only if the request enabled thinking, as Anthropic does. Otherwise it is dropped. |
 | `--anthropic-thinking-kwarg <key>` | `chat_template_kwargs` key set to the request's thinking on/off (`enabled`/`adaptive` → true, `disabled` → false); repeatable; default `thinking` (DeepSeek). A request without `thinking` leaves the backend's default. Empty sends none. |
 | `--anthropic-max-tokens-cap N` | Clamp `max_tokens`. Claude Code asks for 32k output tokens on every call; a backend whose context cannot fit prompt + that refuses the request. 0 = as sent. |
 | `--anthropic-debug-dir DIR` | Append every exchange — Anthropic request, translated request, raw backend response, translated response — to `DIR/anthropic-exchanges.jsonl`. Bodies only, never headers; contains full prompts. The way to tell a translation bug from model behaviour. |
 
 **Credentials.** The client's `x-api-key` / `Authorization` authenticates to the
-router (`--api-key`) and goes no further; the backend gets its route's own
-credential (`using <file>`), or none.
+router (`--api-key`) and goes no further. Each pool decides separately what its
+upstream gets, independent of the translation: `using <file>` authenticates the
+router to it with a mounted key, `using client` forwards the caller's own key —
+the shape a hosted API the user pays for requires — and with neither the pool
+gets no credential, which is the safe default. A route list shaped like the
+example above reads: Claude models → Anthropic with the caller's key, `inkling`
+→ the local fleet with no credential at all. See *Credentials* below.
 
 ### What is translated
 
@@ -976,11 +1006,15 @@ credential (`using <file>`), or none.
 | Stop reasons | `stop` → `end_turn`, or `stop_sequence` (+ the sequence) when vLLM's `stop_reason` names one of the request's; `length` → `max_tokens`; `tool_calls` → `tool_use`; `content_filter` → `refusal`. |
 | Usage | `input_tokens` = prompt − cached, `cache_read_input_tokens` = cached, `output_tokens`; `cache_creation_input_tokens` is 0. `message_start` carries an estimate; `message_delta` the real numbers. |
 | Errors | Anthropic envelope with the type for the status (`invalid_request_error`, `authentication_error`, `not_found_error`, `rate_limit_error`, `overloaded_error` for 503/529, `api_error`). A backend context-length refusal is reworded `prompt is too long: ...`, which Claude Code acts on by compacting. |
-| `count_tokens` | The backend's `/tokenize` when the pool routes it; otherwise the router's byte estimate of the translated prompt. |
+| `count_tokens` | Translates and routes as the messages path does: the backend's `/tokenize` when the pool serves it, otherwise the router's byte estimate of the translated prompt. A native Anthropic model's `count_tokens` is forwarded untranslated, and the client gets the upstream's own count. |
 | Ignored, never refused | `anthropic-version`, `anthropic-beta` (not forwarded), `context_management`, `service_tier`, `container`, `mcp_servers`, `citations`, unknown block types. |
 
 **Not translated:** Batches, Files and Models API endpoints; prompt-caching
 semantics (`cache_control` TTLs); server tools; `redacted_thinking` content.
+
+All of the above describes the *translated* path. A native Anthropic model
+follows none of it — its request reaches the upstream byte for byte, and so
+does its answer.
 
 ---
 

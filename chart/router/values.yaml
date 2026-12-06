@@ -240,6 +240,29 @@ router:
   default: ""
   # default: "https://api.anthropic.com using client"
 
+  # Anthropic Messages API translation (the binary's --anthropic-api). Off by
+  # default. With it on, POST /v1/messages and /v1/messages/count_tokens are
+  # translated to the fleet's /v1/chat/completions and back, so an Anthropic
+  # client (Claude Code) uses an OpenAI-only backend, streaming and tools
+  # included. A Messages request whose model matches NO modelMap rule is a
+  # native Anthropic model: it is forwarded UNTRANSLATED to its route — the
+  # way to serve real Claude models and a translated local model from one
+  # router. Set "default" to "https://api.anthropic.com using client" to make
+  # every unmapped model reach the hosted API with the CALLER's key; with no
+  # catch-all an unmapped model is a 404.
+  anthropicApi:
+    enabled: false
+    # '<pattern>=<model>' rules; comma-separated substrings of the client's
+    # model name, or '*'; first match wins; repeatable. The model to the
+    # right is what the local fleet serves. Everything not listed here is
+    # forwarded untranslated.
+    modelMap:
+      # - "inkling=thinkingmachines/Inkling-2-Small"
+    thinkingKwargs: ["thinking"] # chat_template_kwargs key set true/false from the request's thinking; empty list sends none at all
+    thinking: request           # request | always | never
+    maxTokensCap: 0              # clamp max_tokens; 0 forwards the client's value
+    debugDir: ""                 # append full exchanges to <dir>/anthropic-exchanges.jsonl
+
   # Patterns that trigger stripping of Authorization/x-api-key/anthropic-beta
   # headers before forwarding (useful for unauth'd internal upstreams).
   stripAuthWhen: []

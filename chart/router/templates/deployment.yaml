@@ -85,6 +85,34 @@ spec:
             {{- if .Values.router.userPrefix }}
             - "--user-prefix"
             {{- end }}
+            {{- with .Values.router.anthropicApi }}
+            {{- if .enabled }}
+            - "--anthropic-api"
+            {{- range .modelMap }}
+            - "--anthropic-model-map={{ . }}"
+            {{- end }}
+            {{- if .thinking }}
+            - "--anthropic-thinking={{ .thinking }}"
+            {{- end }}
+            {{- if hasKey . "thinkingKwargs" }}
+            {{- /* Explicitly-set-but-empty list must send none at all, not the
+                   binary default ('thinking'); absent means the binary default. */}}
+            {{- if .thinkingKwargs }}
+            {{- range .thinkingKwargs }}
+            - "--anthropic-thinking-kwarg={{ . }}"
+            {{- end }}
+            {{- else }}
+            - "--anthropic-thinking-kwarg="
+            {{- end }}
+            {{- end }}
+            {{- if .maxTokensCap }}
+            - "--anthropic-max-tokens-cap={{ .maxTokensCap }}"
+            {{- end }}
+            {{- if .debugDir }}
+            - "--anthropic-debug-dir={{ .debugDir }}"
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.router.backends }}
             - "--backends={{ include "app.endpointList" .Values.router.backends }}"
             {{- end }}

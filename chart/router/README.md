@@ -29,6 +29,39 @@ picks up the resource. Set it explicitly if you need a non-default controller:
   --set ingress.className=nginx
 ```
 
+## Anthropic Messages clients (Claude Code) with a local model
+
+The chart renders the binary's `--anthropic-api` translation mode, which makes
+POST /v1/messages and /v1/messages/count_tokens translate to the fleet's
+/v1/chat/completions and back — so Claude Code uses an OpenAI-only fleet,
+streaming and tools included.
+
+A Messages request whose model matches NO `modelMap` rule is a native Anthropic
+model: it is forwarded UNTRANSLATED to its route, with the caller's key if
+its route says `using client`. So one router serves both a translated local
+model and the hosted Claude models, and /v1/models merges the two.
+
+```yaml
+router:
+  anthropicApi:
+    enabled: true
+    modelMap:
+      - "inkling=thinkingmachines/Inkling-2-Small"
+    thinkingKwargs: ["thinking"]   # [] sends nothing at all
+    thinking: request
+    maxTokensCap: 0
+  routes:
+    - patterns: [inkling]
+      endpoints: ["http://vllm:8000"]
+  default: "https://api.anthropic.com using client"
+```
+
+Every `claude-*` model then goes to Anthropic on the CALLER's key, `inkling`
+goes to the local fleet translated, and `GET /v1/models` lists both. A caller
+with no key of their own pointed at this router can use the local model by
+naming it; they need an Anthropic key for anything else. The merged listing
+follows Anthropic's `has_more`/`last_id` pagination.
+
 ## Multi-route example
 
 Routes use the syntax `<pattern> => <upstream>[ as <model>]`. Pattern is
@@ -80,6 +113,8 @@ Key values (see `values.yaml` for the full list):
 | `router.noCostRouting` | `false` | Route with the affinity ladder instead of the default cost routing. Required by `router.prefillSplit.enabled`, `router.signals.softNodeConcurrency`, `router.signals.transientFallbackThreshold` and a non-default `router.signals.splitGuard`; without it the router refuses to start |
 | `router.routes` | `[]` | Repeated `--route` flags |
 | `router.default` | `""` | Catch-all `--default` flag |
+| `router.anthropicApi.enabled` | `false` | Serve the Messages API by translating to chat completions (`--anthropic-api`) |
+| `router.anthropicApi.modelMap` | `[]` | `'<pattern>=<model>'` rules to translate; everything else is forwarded untranslated |
 | `router.capture` | `""` | `""`, `"raw"`, or `"redacted"` |
 | `ingress.enabled` | `false` | Expose externally |
 | `ingress.className` | `""` | Leave empty to use the cluster default |
