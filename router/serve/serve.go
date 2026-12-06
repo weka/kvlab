@@ -100,6 +100,13 @@ type Route struct {
 	DiscoveryPort     int
 	DiscoveryPortName string
 
+	// DiscoverModels means the route claims exactly the models its pool
+	// serves, learned from the pool's own /v1/models listing once a backend
+	// is healthy enough to ask. The listing replaces the rule's patterns:
+	// until the first answer lands the route matches nothing, and there is
+	// no cost to leaving it on an otherwise-idle host.
+	DiscoverModels bool
+
 	// Passive forces this route's endpoints to skip active health probing.
 	//
 	// Normally this is DISCOVERED rather than declared: a vLLM-style backend
@@ -733,6 +740,7 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 
 	var rules []routing.Rule
 	var pools []*pool.Pool
+	var discovered []*routing.ModelSet
 	// Endpoints the startup probe identified as NOT vLLM — a hosted API, most
 	// often. The aggregator is told about these so it never asks them for
 	// counters they do not have; everything else it works out by scraping,
@@ -742,7 +750,11 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 	for i, rt := range opts.Routes {
 		name := rt.Name
 		if name == "" {
-			name = poolName(rt.Patterns, i)
+			if rt.DiscoverModels {
+				name = fmt.Sprintf("discover-%d", i)
+			} else {
+				name = poolName(rt.Patterns, i)
+			}
 		}
 		var backends []pool.Backend
 		// unmanaged counts endpoints the router cannot probe — a hosted API, or
@@ -839,6 +851,17 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 			ForwardClientCredential: rt.ForwardClientCredential,
 			Transparent:             transparent,
 		}
+		var discoverSet *routing.ModelSet
+		if rt.DiscoverModels {
+			// A route with no patterns of its own claims exactly what its
+			// backend serves, learned by the same probe that resolves the
+			// auto-model rewrite. The discovered set also tells the Messages
+			// translation which models are local, which is what makes a bare
+			// 'discover => url' translate the fleet and leave the rest alone.
+			discoverSet = &routing.ModelSet{}
+			rule.Patterns = nil
+			rule.Models = discoverSet
+		}
 		// Discovery only has something to add when the operator was not
 		// explicit. It runs in the background against the POOL, and only once a
 		// backend is healthy — see automodel.go for why both of those matter.
@@ -847,9 +870,19 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 		// the provider is being asked for, and rewriting it would be the router
 		// editing a request it has undertaken to pass through. The probe would
 		// also be futile — a hosted listing needs a credential this has none of.
+		discoverModels := rt.DiscoverModels && !transparent
 		if rt.RewriteModel == "" && autoMode != autoModelOff && !transparent {
 			rule.AutoModel = &atomic.Pointer[string]{}
 			go resolveAutoModel(ctx, autoMode, p.Name, p.Registry, cred, rule.AutoModel, log)
+		}
+		if discoverModels {
+			// The listing probe runs behind the health check, same ordering as
+			// auto-model: a hosted API with no listing answers once, and this
+			// is bounded the same way.
+			go resolveModelSet(ctx, p.Name, p.Registry, cred, rule.Models, log)
+		}
+		if discoverSet != nil {
+			discovered = append(discovered, discoverSet)
 		}
 		rules = append(rules, rule)
 	}
@@ -915,6 +948,7 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 
 	var inner http.Handler = gw
 	if opts.Anthropic != nil {
+		opts.Anthropic.Discovered = append(opts.Anthropic.Discovered, discovered...)
 		ah, err := opts.Anthropic.middleware(opts, gw, log)
 		if err != nil {
 			return nil, err

@@ -117,6 +117,13 @@ func modelFromBody(b []byte) string {
 	return req.Model
 }
 
+func (h *recordingHostedAPI) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.messages = nil
+	h.countTokens = nil
+}
+
 func (h *recordingHostedAPI) messageCalls() []recordedRequest {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -352,5 +359,84 @@ func TestMixedHostedModelStreamingPassesThrough(t *testing.T) {
 	}
 	if string(body) != sse {
 		t.Errorf("the relayed stream was reassembled or truncated\ngot  %q\nwant %q", body, sse)
+	}
+}
+
+// 'discover => url': the route claims exactly the models the pool serves,
+// listed by GET /v1/models, and the Messages translation covers exactly
+// those models — the client never names a model the fleet does not serve,
+// no model map required. Each upstream answers with a distinguishable
+// message id, so "routed to the local pool" and "forwarded to Anthropic"
+// never look alike regardless of when discovery lands.
+func TestDiscoverRouteClaimsServedModels(t *testing.T) {
+	fleet, _ := mockFleet(t, 2, mockvllm.SurfaceVLLM)
+	hosted := newRecordingHostedAPI(t, []string{"claude-fable-5-2"})
+
+	rt := startRouter(t, serve.Options{
+		AutoModel: "off",
+		Anthropic: &serve.AnthropicOptions{ThinkingKwargs: []string{}},
+		Routes: []serve.Route{
+			{Name: "local", DiscoverModels: true, Endpoints: fleet},
+			{Name: "anthropic", Patterns: "*", Endpoints: []string{hosted.URL},
+				ForwardClientCredential: true, Passive: true},
+		},
+	})
+	defer rt.Close()
+
+	// Discovery is asynchronous: until the pool's listing has been read the
+	// route claims nothing. Wait for the fleet's own answer, which the mock
+	// stamps with a msg_mock-* id; the hosted stand-in stamps msg_hosted.
+	eventually(t, func() bool {
+		local := messagesCall(t, context.Background(), rt, `{"model":"local-model","max_tokens":4,
+		  "messages":[{"role":"user","content":"hi"}]}`, "")
+		defer local.Body.Close()
+		b, _ := io.ReadAll(local.Body)
+		return local.StatusCode == http.StatusOK && strings.Contains(string(b), `mock-`)
+	})
+	// Polls before discovery lands legitimately fell through to the
+	// catch-all (nothing else matched yet); discard them.
+	hosted.reset()
+
+	// The merged listing carries the fleet's id and Anthropic's.
+	listReq, _ := http.NewRequest(http.MethodGet, rt.URL+"/v1/models", nil)
+	listReq.Header.Set("X-Api-Key", "sk-ant-client-key")
+	listResp, err := rt.Client().Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listBody, _ := io.ReadAll(listResp.Body)
+	listResp.Body.Close()
+	var listing struct {
+		Data []struct {
+			ID   string `json:"id"`
+			Pool string `json:"pool"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(listBody, &listing); err != nil {
+		t.Fatalf("merged listing is not JSON: %v: %s", err, listBody)
+	}
+	ids := map[string]string{}
+	for _, m := range listing.Data {
+		ids[m.ID] = m.Pool
+	}
+	if got := ids["local-model"]; got != "local" {
+		t.Errorf("merged models: local-model from pool %q, want local (listing %s)", got, listBody)
+	}
+	if got := ids["claude-fable-5-2"]; got != "anthropic" {
+		t.Errorf("merged models: claude-fable-5-2 from pool %q, want anthropic", got)
+	}
+
+	// A Claude model stays native: the hosted API sees it untranslated,
+	// with the caller's key; the fleet sees nothing of it.
+	ant := messagesCall(t, context.Background(), rt, `{"model":"claude-fable-5-2","max_tokens":20,
+	  "messages":[{"role":"user","content":"Hello"}]}`, "")
+	antBody, _ := io.ReadAll(ant.Body)
+	ant.Body.Close()
+	if ant.StatusCode != http.StatusOK {
+		t.Fatalf("claude model: status %d: %s", ant.StatusCode, antBody)
+	}
+	calls := hosted.messageCalls()
+	if len(calls) != 1 || calls[0].Model != "claude-fable-5-2" {
+		t.Fatalf("hosted API calls %+v, want exactly one for claude-fable-5-2", calls)
 	}
 }

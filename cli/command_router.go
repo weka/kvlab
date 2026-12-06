@@ -145,7 +145,7 @@ type RouterServeCommand struct {
 }
 
 type routeRule struct {
-	patterns []string // lowercased substrings; empty means catch-all
+	patterns []string // lowercased substrings; empty means catch-all (or discover)
 	// endpoints are the interchangeable upstreams serving these models. One is
 	// a plain proxy; several and the affinity flow routes between them. The
 	// pipe-separated form is the same syntax the client already accepts for a
@@ -176,6 +176,10 @@ type routeRule struct {
 	// while requests are being served — hence the atomic. Read via
 	// effectiveRewrite, never directly.
 	autoModel atomic.Pointer[string]
+	// discover means the route has no patterns of its own: ask the pool
+	// what it serves and match on the answer, and translate exactly those
+	// models. Set by the 'discover' pattern: 'discover => url'.
+	discover bool
 }
 
 // effectiveRewrite is the model name to write into the forwarded body, or ""
@@ -192,6 +196,11 @@ func (r *routeRule) effectiveRewrite() string {
 }
 
 func (r *routeRule) matches(model string) bool {
+	if r.discover {
+		// A discover rule claims nothing locally; the gateway route inside
+		// serve is matched on the derived listing instead.
+		return false
+	}
 	if len(r.patterns) == 0 {
 		return true
 	}
@@ -243,6 +252,8 @@ func (c *RouterServeCommand) Execute(args []string) error {
 
 	stripPatterns := normalizePatternList(c.StripAuth)
 	for _, r := range rules {
+		// A discover rule carries no patterns, so it matches the '*' strip
+		// token like a catch-all does.
 		if matchesAny(r.patterns, stripPatterns) || (len(r.patterns) == 0 && hasCatchAll(stripPatterns)) {
 			r.stripAuth = true
 		}
@@ -276,6 +287,7 @@ func (c *RouterServeCommand) Execute(args []string) error {
 			RewriteModel:            r.rewriteModel,
 			StripAuth:               r.stripAuth,
 			Passive:                 c.Passive,
+			DiscoverModels:          r.discover,
 		})
 	}
 
@@ -519,13 +531,22 @@ func parseRoute(spec string) (*routeRule, error) {
 	}
 
 	var patterns []string
+	discover := false
 	if lhs != "*" {
-		patterns = normalizePatternList([]string{lhs})
+		if strings.EqualFold(lhs, "discover") {
+			// 'discover => url': claim exactly the models this pool serves,
+			// by their own ids, once its /v1/models answers. Until then the
+			// route matches nothing, and the request falls through to the
+			// next rule.
+			discover = true
+		} else {
+			patterns = normalizePatternList([]string{lhs})
+		}
 	}
 	return &routeRule{patterns: patterns, endpoints: endpoints,
 		discoverSelector: selector, discoverPort: discPort, discoverPortName: discPortName,
 		rewriteModel:   rewrite,
-		credentialFile: credFile, forwardClient: forwardClient}, nil
+		credentialFile: credFile, forwardClient: forwardClient, discover: discover}, nil
 }
 
 // parsePodsToken reads the endpoint form

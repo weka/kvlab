@@ -935,13 +935,30 @@ thinking — against a model that is not Claude.
 ```bash
 kvlab router serve \
   --listen 127.0.0.1:8080 \
-  --route '* => http://vllm-host:8000 using /path/to/backend.key' \
-  --anthropic-api \
-  --anthropic-model-map '*=deepseek-ai/DeepSeek-V4.1-Flash'
+  --route 'discover => http://vllm-host:8000' \
+  --default 'https://api.anthropic.com using client' \
+  --anthropic-api
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=dummy \
-ANTHROPIC_MODEL=claude-sonnet-4-5 ANTHROPIC_SMALL_FAST_MODEL=claude-haiku-4-5 claude
+  ANTHROPIC_MODEL=thinkingmachines/Inkling-2-Small ANTHROPIC_SMALL_FAST_MODEL=thinkingmachines/Inkling-2-Small \
+  claude
 ```
+
+The `discover` pattern asks the pool what it serves (`GET /v1/models`), matches
+on the answer, and translates exactly that. No model map is required and no name
+has to be looked up: on a single-model fleet, `claude` sees the fleet's own model
+plus the Anthropic ones in `/v1/models`, and names the model it can use. An
+unmapped model name (anything the fleet does not report) is a native Anthropic
+model and goes to the catch-all route untranslated; a fleet-served name is
+translated to whatever the fleet serves, never sent to Anthropic. Until the first
+discovery probe answers (a backend has passed health), the route claims nothing.
+
+Use a `--route '<pattern> => ...'` with `as <model>` when the client's name for
+the model differs from the fleet's, or to translate a Claude-shaped name for a
+fleet that serves it — or pass `--anthropic-model-map` with `'*=<backend model>'`
+to translate every name unconditionally. All three compose; none requires the
+other. `discover` routes and pattern routes are ordinary rules: first match wins,
+in the order given.
 
 A translated request is handed to the ordinary routing handler as a
 `/v1/chat/completions` request, so it is authorised, prefix-affinity routed,
@@ -968,10 +985,11 @@ kvlab router serve \
   --anthropic-api --anthropic-model-map 'inkling=thinkingmachines/Inkling-2-Small'
 ```
 
-The right side of the map rule is what routing sees, so the fleet route must
-match on that name — here, the backend's own id — not on the client's. (With
-`as <model>` on the route the fleet answers to the rewrite, so the route would
-match the client's name instead.)
+With an explicit map, the right side of the map rule is what routing sees, so the
+fleet route must match on that name — here, the backend's own id — not on the
+client's. (With `as <model>` on the route the fleet answers to the rewrite, so it
+would match the client's name instead.) The `discover` form removes the need for
+this bookkeeping entirely.
 
 | Flag | Meaning |
 |---|---|

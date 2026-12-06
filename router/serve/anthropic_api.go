@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/weka/kvlab/router/internal/anthropicapi"
+	"github.com/weka/kvlab/router/internal/routing"
 )
 
 // AnthropicOptions configures the Anthropic Messages API translation mode
@@ -22,8 +23,14 @@ type AnthropicOptions struct {
 	// ModelMap entries are "<pattern>=<model>": comma-separated substrings of
 	// the client's model name (or "*"), first match wins. An unmatched name
 	// is not translated; it is forwarded untranslated to the route that
-	// serves it. With no entries every request is translated.
+	// serves it. With no entries and no discovered sets every request is
+	// translated.
 	ModelMap []string
+	// Discovered sets are the exact ids the named pools serve, learned on a
+	// background goroutine from each pool's own /v1/models listing. A set
+	// that is still empty at request time behaves as if it listed nothing:
+	// the translation falls through to the map and the default.
+	Discovered []*routing.ModelSet
 	// ThinkingKwargs are chat_template_kwargs keys set to the request's
 	// thinking on/off. Empty sends none.
 	ThinkingKwargs []string
@@ -61,6 +68,9 @@ func (a *AnthropicOptions) middleware(opts Options, next http.Handler, log *slog
 			return nil, fmt.Errorf("--anthropic-model-map: %w", err)
 		}
 		cfg.ModelMap = append(cfg.ModelMap, r)
+	}
+	for _, set := range a.Discovered {
+		cfg.Discovered = append(cfg.Discovered, set)
 	}
 	log.Info("serving the Anthropic Messages API by translation to chat completions",
 		"model_map", a.ModelMap, "thinking", cfg.Thinking, "thinking_kwargs", a.ThinkingKwargs,

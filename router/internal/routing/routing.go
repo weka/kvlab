@@ -26,7 +26,12 @@ type Rule struct {
 	// catch-all — the shape a router has when it fronts one fleet and serves
 	// every model from it.
 	Patterns []string
-	Pool     *pool.Pool
+	// Models, when set, overrides Patterns with the exact model ids a pool
+	// serves, filled in asynchronously by the pool's own model-listing
+	// probe. It is how a route with no patterns of its own still recognises
+	// what its backend serves: nothing is claimed until the answer lands.
+	Models *ModelSet
+	Pool   *pool.Pool
 	// RewriteModel replaces the request's model before forwarding, so a
 	// client's name for a model can differ from the backend's.
 	RewriteModel string
@@ -53,6 +58,19 @@ type Rule struct {
 }
 
 func (r Rule) matches(model string) bool {
+	if r.Models != nil {
+		models := r.Models.Load()
+		if len(models) == 0 {
+			return false
+		}
+		lower := strings.ToLower(model)
+		for _, m := range models {
+			if strings.ToLower(m) == lower {
+				return true
+			}
+		}
+		return false
+	}
 	if len(r.Patterns) == 0 {
 		return true
 	}
@@ -70,6 +88,11 @@ func (r Rule) String() string {
 	pat := "*"
 	if len(r.Patterns) > 0 {
 		pat = strings.Join(r.Patterns, ",")
+	}
+	if r.Models != nil {
+		if models := r.Models.Load(); len(models) > 0 {
+			pat = strings.Join(models, ",") + " (discovered)"
+		}
 	}
 	out := fmt.Sprintf("%s => pool %q (%d endpoints)", pat, r.Pool.Name,
 		len(r.Pool.Registry.Snapshot().Backends))

@@ -66,15 +66,27 @@ func (r ModelRule) matches(model string) bool {
 	return false
 }
 
+// DiscoveredSet is the model ids one discovered pool serves. The method
+// shape (rather than a *routing.ModelSet) keeps this package free of the
+// routing import.
+type DiscoveredSet interface {
+	Load() []string
+}
+
 // Config is the translation mode's configuration.
 type Config struct {
 	// ModelMap rewrites the client's model name before routing; first match
 	// wins. A name matching no rule is treated as a Native Anthropic model:
 	// the Messages body is forwarded untranslated, so it can reach an
 	// Anthropic-format upstream with everything this translation drops
-	// (cache_control, betas, signatures) intact. With no rules every request
-	// is translated.
+	// (cache_control, betas, signatures) intact. With no rules and no
+	// discovered sets every request is translated.
 	ModelMap []ModelRule
+	// Discovered sets are the exact ids the discovered pools serve, learned in
+	// the background. A name present in any set is translated. With at least
+	// one set the translation is chosen by set membership or map rule; a name
+	// in neither is native.
+	Discovered []DiscoveredSet
 	// ThinkingKwargs are the chat_template_kwargs keys set to the request's
 	// thinking on/off. Empty never sends any.
 	ThinkingKwargs []string
@@ -113,16 +125,30 @@ func (c *Config) mapModel(model string) string {
 
 // native reports whether a request for model is a Native Anthropic model: it
 // matches none of the map rules, so there is nothing translation should do
-// with it and the Messages body is forwarded as written. With no rules at all
-// the map says nothing about what the client wants, so every request is
-// translated.
+// with it and the Messages body is forwarded as written. With no rules and no
+// discovered sets the map says nothing about what the client wants, so every
+// request is translated (the single-fleet case). With at least one discovered
+// set, a name the fleet serving it reports is translated and a name nothing
+// reports is native — the local fleet serves, Claude goes through untouched.
 func (c *Config) native(model string) bool {
-	if len(c.ModelMap) == 0 {
+	hasRules := len(c.ModelMap) > 0 || len(c.Discovered) > 0
+	if !hasRules {
 		return false
 	}
 	for _, r := range c.ModelMap {
 		if r.matches(model) {
 			return false
+		}
+	}
+	lower := strings.ToLower(model)
+	for _, set := range c.Discovered {
+		if set == nil {
+			continue
+		}
+		for _, m := range set.Load() {
+			if strings.ToLower(m) == lower {
+				return false
+			}
 		}
 	}
 	return true

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/weka/kvlab/router/internal/registry"
+	"github.com/weka/kvlab/router/internal/routing"
 )
 
 // Auto-model discovery: a route with no explicit `as <model>` asks its own pool
@@ -122,6 +123,53 @@ func resolveAutoModel(ctx context.Context, mode string, name string, reg *regist
 		slot.Store(&picked)
 		log.Info("auto-model: rewriting every matching request's model to what the pool serves",
 			"pool", name, "model", picked)
+		return
+	}
+}
+
+// resolveModelSet fills slot with the models a pool serves, once the pool has
+// a backend healthy enough to ask, so a route with no patterns can claim
+// exactly them. It returns when an answer lands, when the pool settles as
+// serving nothing listable, or when ctx ends. Unlike resolveAutoModel it does
+// not rewrite; it only populates the model set.
+func resolveModelSet(ctx context.Context, name string, reg *registry.Registry,
+	cred string, slot *routing.ModelSet, log *slog.Logger) {
+	attempts := 0
+	for {
+		avail := available(reg)
+		if len(avail) == 0 {
+			if !sleep(ctx, autoModelPoll) {
+				return
+			}
+			continue
+		}
+
+		var models []string
+		var err error
+		for _, b := range avail {
+			models, err = listModels(ctx, b.URL, cred)
+			if err == nil {
+				break
+			}
+			log.Debug("discover: backend did not answer a model listing, trying the next",
+				"pool", name, "backend", redactURL(b.URL), "err", err)
+		}
+		if err != nil {
+			attempts++
+			if attempts >= autoModelAttempts {
+				log.Info("discover: no healthy backend in the pool answers a model listing, "+
+					"so the route claims nothing and rewriting is left untouched",
+					"pool", name, "backends", len(avail), "attempts", attempts, "err", err)
+				return
+			}
+			if !sleep(ctx, autoModelPoll) {
+				return
+			}
+			continue
+		}
+		slot.Set(models)
+		log.Info("discover: pool serves these models; the route claims and handles them by their own ids",
+			"pool", name, "models", models)
 		return
 	}
 }
