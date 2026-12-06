@@ -6,7 +6,8 @@
 // it is authorised, routed with prefix affinity, retried and measured exactly
 // like native OpenAI traffic. The response — a JSON body or an SSE stream — is
 // translated back as it is written. Nothing below the gateway knows a
-// translation happened.
+// translation happened. A request whose model the map does not claim is a
+// Native Anthropic model and is forwarded to the gateway untranslated.
 //
 // The translation is deliberately lossy in one direction only: Anthropic
 // features with no Chat Completions counterpart (server tools, prompt caching

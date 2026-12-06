@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/weka/kvlab/router/internal/clock"
+	"github.com/weka/kvlab/router/internal/jsonscan"
 )
 
 // ThinkingMode decides when backend reasoning is shown as thinking blocks.
@@ -68,8 +69,11 @@ func (r ModelRule) matches(model string) bool {
 // Config is the translation mode's configuration.
 type Config struct {
 	// ModelMap rewrites the client's model name before routing; first match
-	// wins, and an unmatched name is forwarded unchanged (a route's own
-	// `as <model>` or auto-model may still rewrite it).
+	// wins. A name matching no rule is treated as a Native Anthropic model:
+	// the Messages body is forwarded untranslated, so it can reach an
+	// Anthropic-format upstream with everything this translation drops
+	// (cache_control, betas, signatures) intact. With no rules every request
+	// is translated.
 	ModelMap []ModelRule
 	// ThinkingKwargs are the chat_template_kwargs keys set to the request's
 	// thinking on/off. Empty never sends any.
@@ -104,6 +108,42 @@ func (c *Config) mapModel(model string) string {
 			return r.Model
 		}
 	}
+	return model
+}
+
+// native reports whether a request for model is a Native Anthropic model: it
+// matches none of the map rules, so there is nothing translation should do
+// with it and the Messages body is forwarded as written. With no rules at all
+// the map says nothing about what the client wants, so every request is
+// translated.
+func (c *Config) native(model string) bool {
+	if len(c.ModelMap) == 0 {
+		return false
+	}
+	for _, r := range c.ModelMap {
+		if r.matches(model) {
+			return false
+		}
+	}
+	return true
+}
+
+// requestModel reads the model field without building a typed model of the
+// body. A body that is not a JSON object, or carries no model, is reported as
+// unknown: the request is translated (and then refused, or routed as sent)
+// exactly as it would have been without this lookahead, rather than passed to
+// a backend that is expecting a different wire format.
+func requestModel(body []byte) string {
+	model := ""
+	_ = jsonscan.Fields(body, func(key, value []byte) bool {
+		if string(key) == "model" {
+			if s, ok := jsonscan.String(value); ok {
+				model = string(s)
+			}
+			return false
+		}
+		return true
+	})
 	return model
 }
 

@@ -25,6 +25,11 @@ const (
 // Middleware serves the Messages API by translation, passing everything else
 // to next unchanged. next is the router's ordinary handler; a translated
 // request reaches it as a /v1/chat/completions request in every respect.
+//
+// A Messages request whose model matches none of the configured model-map
+// rules is a Native Anthropic model: it is not translated at all, and the
+// body and headers are handed to next as the client sent them, reaching a
+// Messages-capable route (usually the hosted Anthropic API) intact.
 func Middleware(cfg Config, next http.Handler) http.Handler {
 	cfg.withDefaults()
 	h := &handler{cfg: cfg, next: next}
@@ -84,32 +89,131 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "could not read request body")
 		return
 	}
-	tr, err := toOpenAI(raw, &h.cfg)
-	if err != nil {
-		var re *RequestError
-		if errors.As(err, &re) {
-			// Logged: a refusal here is either a broken client or a shape the
-			// translation does not know yet, and only the second is ours to fix.
-			h.cfg.Log.Warn("anthropic request refused", "err", re.Msg)
-			if h.debug != nil {
-				h.debug.record(raw, nil, http.StatusBadRequest, nil, errorJSON(http.StatusBadRequest, re.Msg), h.cfg.Log)
+	var pw *passthroughWriter
+	if h.cfg.native(requestModel(raw)) {
+		// A model the map does not claim is somebody else's model: forward
+		// the Messages body as written, as the router without this mode
+		// would. The anthropic-* headers ride along untouched, which is what
+		// lets a hosted Anthropic API see exactly what its client sent — and
+		// an Anthropic client gets its own error envelope in return.
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		r.ContentLength = int64(len(raw))
+		r.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+		pw = &passthroughWriter{ResponseWriter: w}
+		w = pw
+	} else {
+		tr, err := toOpenAI(raw, &h.cfg)
+		if err != nil {
+			var re *RequestError
+			if errors.As(err, &re) {
+				// Logged: a refusal here is either a broken client or a shape the
+				// translation does not know yet, and only the second is ours to fix.
+				h.cfg.Log.Warn("anthropic request refused", "err", re.Msg)
+				if h.debug != nil {
+					h.debug.record(raw, nil, http.StatusBadRequest, nil, errorJSON(http.StatusBadRequest, re.Msg), h.cfg.Log)
+				}
+				writeError(w, http.StatusBadRequest, re.Msg)
+				return
 			}
-			writeError(w, http.StatusBadRequest, re.Msg)
+			writeError(w, http.StatusInternalServerError, "could not translate request: "+err.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not translate request: "+err.Error())
+		if len(tr.dropped) > 0 {
+			h.cfg.Log.Debug("anthropic request carried input the backend cannot represent; dropped",
+				"dropped", strings.Join(dedupe(tr.dropped), ", "))
+		}
+		if api == countTokensPath {
+			h.countTokens(w, r, prefix, tr)
+			return
+		}
+		h.messages(w, r, prefix, tr, raw)
 		return
 	}
-	if len(tr.dropped) > 0 {
-		h.cfg.Log.Debug("anthropic request carried input the backend cannot represent; dropped",
-			"dropped", strings.Join(dedupe(tr.dropped), ", "))
+	h.next.ServeHTTP(w, r)
+	if pw != nil {
+		pw.finish(r.Context().Err() != nil)
 	}
-	if api == countTokensPath {
-		h.countTokens(w, r, prefix, tr)
-		return
-	}
-	h.messages(w, r, prefix, tr, raw)
 }
+
+// upstreamServedHeader names on every relayed response the upstream URL
+// that served it (proxy.BackendHeader). Its presence tells this middleware
+// an answer came from an upstream — its shape is that upstream's business —
+// while its absence means the router wrote its own dialect error envelope,
+// which an Anthropic client cannot read. Kept as a local constant rather
+// than imported so this package stays a leaf; a test pins the two equal.
+const upstreamServedHeader = "X-Kvlab-Backend"
+
+// passthroughWriter relays a native (untranslated) response to the client.
+// Responses under 400 pass through as they arrive, streaming included. A
+// 4xx/5xx with no upstream marker is the router's own dialect envelope —
+// the only body an Anthropic client cannot read — so it is held, decoded
+// and re-emitted in the Anthropic envelope. An upstream-marked error is
+// relayed verbatim, whatever it says: it is already in the shape the
+// upstream's own clients parse.
+type passthroughWriter struct {
+	http.ResponseWriter
+	status   int
+	upstream bool
+	buf      bytes.Buffer
+}
+
+func (w *passthroughWriter) WriteHeader(code int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = code
+	if code < http.StatusBadRequest || w.Header().Get(upstreamServedHeader) != "" {
+		w.upstream = true
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *passthroughWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.upstream {
+		return w.ResponseWriter.Write(p)
+	}
+	if w.buf.Len()+len(p) > maxBufferedBody {
+		return 0, errors.New("anthropic passthrough: error body too large to buffer")
+	}
+	return w.buf.Write(p)
+}
+
+// Flush forwards streaming writes, but never commits a buffered
+// router-authored error early: flushing would send the client a 200 before
+// the Anthropic envelope exists.
+func (w *passthroughWriter) Flush() {
+	if w.status >= http.StatusBadRequest && !w.upstream {
+		return
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// finish re-emits a buffered router-authored error in the Anthropic
+// envelope. Anything already relayed (status < 400, or upstream-marked) is
+// untouched.
+func (w *passthroughWriter) finish(clientGone bool) {
+	if w.status == 0 || w.status < http.StatusBadRequest || w.upstream {
+		return
+	}
+	if clientGone {
+		return
+	}
+	msg := upstreamErrorMessage(w.buf.Bytes())
+	if msg == "" {
+		msg = http.StatusText(w.status)
+	}
+	h := w.Header()
+	h.Del("Content-Length")
+	writeError(w.ResponseWriter, w.status, translateErrorMessage(w.status, msg))
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w *passthroughWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // backendRequest is the translated request as the router's handler sees it.
 func backendRequest(r *http.Request, path string, body []byte) *http.Request {

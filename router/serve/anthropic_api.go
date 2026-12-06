@@ -13,10 +13,16 @@ import (
 // /v1/messages/count_tokens are answered by translating to the fleet's
 // /v1/chat/completions and back, so an Anthropic client — Claude Code among
 // them — can use an OpenAI-only backend, tools and streaming included.
+//
+// A Messages request whose model matches none of the map rules is a Native
+// Anthropic model: it reaches the gateway untranslated, so one router can
+// serve a translated OpenAI-only backend for the models the map names and an
+// Anthropic-format upstream (usually the hosted Anthropic API) for the rest.
 type AnthropicOptions struct {
 	// ModelMap entries are "<pattern>=<model>": comma-separated substrings of
 	// the client's model name (or "*"), first match wins. An unmatched name
-	// is forwarded as sent.
+	// is not translated; it is forwarded untranslated to the route that
+	// serves it. With no entries every request is translated.
 	ModelMap []string
 	// ThinkingKwargs are chat_template_kwargs keys set to the request's
 	// thinking on/off. Empty sends none.

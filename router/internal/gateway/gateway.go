@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -506,6 +507,11 @@ type modelsResponse struct {
 		Object  string `json:"object"`
 		OwnedBy string `json:"owned_by"`
 	} `json:"data"`
+	// Anthropic paginates its listing (has_more/last_id, default page 20).
+	// The pointer distinguishes the two shapes; the OpenAI flavour carries
+	// neither and no pagination happens.
+	HasMore *bool  `json:"has_more"`
+	LastID  string `json:"last_id"`
 }
 
 // fetchModels asks one endpoint what it serves.
@@ -526,31 +532,54 @@ func (s *Server) fetchModels(ctx context.Context, base string, from *http.Reques
 
 	var lastErr error
 	for _, path := range []string{"/v1/models", "/models"} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, registry.ResolveURL(base, path), nil)
+		merged, err := s.fetchModelsFrom(ctx, base, path, from, t)
+		if err == nil {
+			return merged, nil
+		}
+		lastErr = fmt.Errorf("models %s%s: %w", base, path, err)
+	}
+	return nil, lastErr
+}
+
+// fetchModelsFrom reads one base+path listing, following Anthropic-style
+// pagination: a page declaring has_more=true is followed with ?after_id=<last_id>
+// until the pages run out or a bound is reached. The cap keeps a misbehaving
+// upstream from turning one /v1/models into an unbounded fetch.
+func (s *Server) fetchModelsFrom(ctx context.Context, base, path string, from *http.Request, t Target) (*modelsResponse, error) {
+	merged := &modelsResponse{}
+	next := ""
+	for page := 0; page < 20; page++ {
+		u := registry.ResolveURL(base, path)
+		if next != "" {
+			u += "?after_id=" + url.QueryEscape(next)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return nil, err
 		}
 		applyPoolCredential(req, from, t)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			lastErr = err
-			continue
+			return nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			lastErr = fmt.Errorf("models %s%s: status %d", base, path, resp.StatusCode)
-			continue
+			return nil, fmt.Errorf("status %d", resp.StatusCode)
 		}
 		var out modelsResponse
 		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out)
 		resp.Body.Close()
 		if err != nil {
-			lastErr = err
+			return nil, err
+		}
+		merged.Data = append(merged.Data, out.Data...)
+		if out.HasMore != nil && *out.HasMore && out.LastID != "" {
+			next = out.LastID
 			continue
 		}
-		return &out, nil
+		return merged, nil
 	}
-	return nil, lastErr
+	return nil, fmt.Errorf("pagination did not terminate after 20 pages")
 }
 
 func orString(v, def string) string {
