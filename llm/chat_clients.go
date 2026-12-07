@@ -251,14 +251,12 @@ func getDynamicChatGetter(model string, params *ChatParams) *ChatGetter {
 		}
 	}
 
-	// Determine MaxTokens with priority: explicit max_tokens > context_size/2 > default
+	// Determine MaxTokens with priority: explicit max_tokens > default.
+	// Note: context_size only sets the context window, not the output budget.
 	maxTokens := 32768 // Default max output tokens
 	if dynConfig.MaxTokens > 0 {
 		// Use explicitly specified max_tokens
 		maxTokens = dynConfig.MaxTokens
-	} else if dynConfig.ContextSize > 0 {
-		// Use a portion of context size for output (e.g., half)
-		maxTokens = dynConfig.ContextSize / 2
 	}
 
 	contextWindow := 131072
@@ -427,14 +425,12 @@ func getOpenRouterChatGetter(model string, params *ChatParams) *ChatGetter {
 	// OpenRouter API endpoint
 	baseURL := "https://openrouter.ai/api/v1/"
 
-	// Determine MaxTokens based on max_tokens, context_size, or use a reasonable default
+	// Determine MaxTokens based on max_tokens, or use a reasonable default.
+	// Note: context_size only sets the context window, not the output budget.
 	maxTokens := 32768 // Default max output tokens
 	if orConfig.MaxTokens > 0 {
 		// Use explicitly specified max_tokens
 		maxTokens = orConfig.MaxTokens
-	} else if orConfig.ContextSize > 0 {
-		// Use a portion of context size for output (e.g., half)
-		maxTokens = orConfig.ContextSize / 2
 	}
 
 	// Create a synthetic ModelInfo for the OpenRouter model
