@@ -113,48 +113,58 @@ type geminiProtocol struct {
 func (geminiProtocol) clientType() ClientType { return ClientTypeGeminiNative }
 func (geminiProtocol) providerName() string   { return "Gemini" }
 
+// geminiContent is one rendered turn; parts stay raw so a part the server
+// produced goes back byte for byte.
+type geminiContent struct {
+	Role  string            `json:"role,omitempty"`
+	Parts []json.RawMessage `json:"parts"`
+}
+
 // geminiParts renders the blocks of turn i. Gemini answers a function call by
 // the function's name, which is resolved from the call the result answers.
-func geminiParts(conv *Conversation, i int) ([]GeminiPart, error) {
-	var parts []GeminiPart
+func geminiParts(conv *Conversation, i int) ([]json.RawMessage, error) {
+	var parts []json.RawMessage
+	add := func(part GeminiPart) error {
+		raw, err := json.Marshal(part)
+		if err != nil {
+			return err
+		}
+		parts = append(parts, raw)
+		return nil
+	}
 	for _, b := range conv.Turns[i].Blocks {
+		if b.Protocol == ClientTypeGeminiNative && len(b.Native) > 0 {
+			parts = append(parts, b.Native)
+			continue
+		}
+		var err error
 		switch b.Type {
 		case BlockText:
-			if b.Text == "" {
-				continue
+			if b.Text != "" {
+				err = add(GeminiPart{Text: b.Text})
 			}
-			part := GeminiPart{Text: b.Text}
-			if b.Protocol == ClientTypeGeminiNative {
-				part.ThoughtSignature = b.Signature
-			}
-			parts = append(parts, part)
 		case BlockImage, BlockFile:
 			if len(b.Data) == 0 {
 				return nil, fmt.Errorf("%s content has no data", b.Type)
 			}
-			parts = append(parts, GeminiPart{InlineData: &GeminiInlineData{MimeType: b.MimeType, Data: base64.StdEncoding.EncodeToString(b.Data)}})
+			err = add(GeminiPart{InlineData: &GeminiInlineData{MimeType: b.MimeType, Data: base64.StdEncoding.EncodeToString(b.Data)}})
 		case BlockToolCall:
-			var args interface{}
-			if err := json.Unmarshal(validArgs(b.ToolArgs), &args); err != nil {
-				return nil, err
-			}
-			part := GeminiPart{FunctionCall: &GeminiFunctionCall{Name: b.ToolName, Args: args}}
-			if b.Protocol == ClientTypeGeminiNative {
-				part.ThoughtSignature = b.Signature
-			}
-			parts = append(parts, part)
+			err = add(GeminiPart{FunctionCall: &GeminiFunctionCall{Name: b.ToolName, Args: validArgs(b.ToolArgs)}})
 		case BlockToolResult:
-			parts = append(parts, GeminiPart{FunctionResult: &GeminiFunctionResult{
+			err = add(GeminiPart{FunctionResult: &GeminiFunctionResult{
 				Name:     conv.toolNameFor(i, b.ToolCallID),
 				Response: map[string]interface{}{"result": b.Text},
 			}})
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	return parts, nil
 }
 
 func (p geminiProtocol) newRequest(ctx context.Context, conv *Conversation, toolset *tools.ToolSet) (*http.Request, []byte, error) {
-	contents := make([]GeminiMessage, 0, len(conv.Turns))
+	contents := make([]geminiContent, 0, len(conv.Turns))
 	for i, t := range conv.Turns {
 		parts, err := geminiParts(conv, i)
 		if err != nil {
@@ -167,7 +177,7 @@ func (p geminiProtocol) newRequest(ctx context.Context, conv *Conversation, tool
 		if t.Role == RoleAssistant {
 			role = "model"
 		}
-		contents = append(contents, GeminiMessage{Role: role, Parts: parts})
+		contents = append(contents, geminiContent{Role: role, Parts: parts})
 	}
 
 	generationConfig := map[string]interface{}{"maxOutputTokens": p.config.MaxTokens}
@@ -243,10 +253,18 @@ func (p geminiProtocol) readResponse(ctx context.Context, body io.Reader, stream
 	defer end()
 	debug := os.Getenv("GEMINI_DEBUG_RESPONSES") == "true"
 
+	// The model turn as the server sent it: each part raw, in order. Text
+	// streams as fragments of one part; consecutive fragments are joined into
+	// the first one, keeping its keys and order.
+	type modelPart struct {
+		raw  json.RawMessage
+		text *strings.Builder // non-nil for a text part still collecting fragments
+		sig  string
+		call *ToolCall
+	}
+	var modelParts []*modelPart
 	var responseContent strings.Builder
-	var textSignature string
 	var toolCalls []ToolCall
-	var functionCallParts []GeminiPart
 	var usageData UsageData
 
 	// The stream is one JSON array of chunks; it is complete when the array closes.
@@ -259,22 +277,29 @@ func (p geminiProtocol) readResponse(ctx context.Context, body io.Reader, stream
 		return nil, nil, fmt.Errorf("expected '[' at start of array, got %v", token)
 	}
 	for dec.More() {
-		var streamMsg GeminiStreamMessage
-		if err := dec.Decode(&streamMsg); err != nil {
+		var chunk struct {
+			Candidates []struct {
+				Content struct {
+					Parts []json.RawMessage `json:"parts"`
+				} `json:"content"`
+			} `json:"candidates"`
+			UsageMetadata GeminiUsageMetadata `json:"usageMetadata"`
+		}
+		if err := dec.Decode(&chunk); err != nil {
 			return nil, nil, fmt.Errorf("failed to decode message: %w", err)
 		}
 		if debug {
-			msgJSON, _ := json.MarshalIndent(streamMsg, "", "  ")
+			msgJSON, _ := json.MarshalIndent(chunk, "", "  ")
 			cyan(fmt.Sprintf("[GEMINI DEBUG] Stream message: %s\n", string(msgJSON)))
 		}
 
 		// PromptTokens = non-cached input only (Gemini includes cached in PromptTokenCount).
-		if streamMsg.UsageMetadata.TotalTokenCount > 0 {
-			usageData.PromptTokens = streamMsg.UsageMetadata.PromptTokenCount
-			usageData.CompletionTokens = streamMsg.UsageMetadata.CandidatesTokenCount
-			usageData.TotalTokens = streamMsg.UsageMetadata.TotalTokenCount
-			usageData.ReasoningTokens = streamMsg.UsageMetadata.ThoughtsTokenCount
-			usageData.CachedTokens = streamMsg.UsageMetadata.CachedContentTokenCount
+		if u := chunk.UsageMetadata; u.TotalTokenCount > 0 {
+			usageData.PromptTokens = u.PromptTokenCount
+			usageData.CompletionTokens = u.CandidatesTokenCount
+			usageData.TotalTokens = u.TotalTokenCount
+			usageData.ReasoningTokens = u.ThoughtsTokenCount
+			usageData.CachedTokens = u.CachedContentTokenCount
 			usageData.PromptTokens -= usageData.CachedTokens
 			if debug {
 				yellow(fmt.Sprintf("[GEMINI DEBUG] Usage: Prompt=%d, Completion=%d, Total=%d, Reasoning=%d, Cached=%d\n",
@@ -282,31 +307,49 @@ func (p geminiProtocol) readResponse(ctx context.Context, body io.Reader, stream
 					usageData.ReasoningTokens, usageData.CachedTokens))
 			}
 		}
-
-		if len(streamMsg.Candidates) == 0 {
+		if len(chunk.Candidates) == 0 {
 			continue
 		}
-		for _, part := range streamMsg.Candidates[0].Content.Parts {
-			if part.Text != "" {
-				responseContent.WriteString(part.Text)
-				stream.Text(part.Text)
-				if part.ThoughtSignature != "" {
-					textSignature = part.ThoughtSignature
-				}
+		for _, raw := range chunk.Candidates[0].Content.Parts {
+			var part struct {
+				Text             string `json:"text"`
+				ThoughtSignature string `json:"thoughtSignature"`
+				FunctionCall     *struct {
+					Name string          `json:"name"`
+					Args json.RawMessage `json:"args"`
+				} `json:"functionCall"`
 			}
-			if part.FunctionCall != nil {
-				functionCallParts = append(functionCallParts, part)
-				argsJSON, err := json.Marshal(part.FunctionCall.Args)
-				if err != nil {
-					argsJSON = []byte("{}")
+			if err := json.Unmarshal(raw, &part); err != nil {
+				return nil, nil, fmt.Errorf("failed to decode part: %w", err)
+			}
+			switch {
+			case part.FunctionCall != nil:
+				args := string(part.FunctionCall.Args)
+				if args == "" || args == "null" {
+					args = "{}"
 				}
 				// Gemini issues no call IDs; index-based IDs keep calls to the
 				// same tool apart within a turn.
-				toolCalls = append(toolCalls, ToolCall{
-					Name:   part.FunctionCall.Name,
-					Args:   string(argsJSON),
-					CallId: fmt.Sprintf("call_%d", len(toolCalls)),
-				})
+				call := ToolCall{Name: part.FunctionCall.Name, Args: args, CallId: fmt.Sprintf("call_%d", len(toolCalls))}
+				toolCalls = append(toolCalls, call)
+				modelParts = append(modelParts, &modelPart{raw: append(json.RawMessage(nil), raw...), call: &call, sig: part.ThoughtSignature})
+			case part.Text != "":
+				responseContent.WriteString(part.Text)
+				stream.Text(part.Text)
+				last := (*modelPart)(nil)
+				if n := len(modelParts); n > 0 && modelParts[n-1].text != nil {
+					last = modelParts[n-1]
+				} else {
+					last = &modelPart{raw: append(json.RawMessage(nil), raw...), text: &strings.Builder{}}
+					modelParts = append(modelParts, last)
+				}
+				last.text.WriteString(part.Text)
+				if part.ThoughtSignature != "" {
+					last.sig = part.ThoughtSignature
+				}
+			default:
+				// Parts with no neutral form are kept as sent.
+				modelParts = append(modelParts, &modelPart{raw: append(json.RawMessage(nil), raw...)})
 			}
 		}
 	}
@@ -317,33 +360,37 @@ func (p geminiProtocol) readResponse(ctx context.Context, body io.Reader, stream
 	span.SetValues("llm.prompt_tokens", usageData.PromptTokens, "llm.completion_tokens", usageData.CompletionTokens, "llm.cached_tokens", usageData.CachedTokens, "llm.reasoning_tokens", usageData.ReasoningTokens)
 
 	turn := &Turn{Role: RoleAssistant}
-	if responseContent.Len() > 0 {
-		turn.Blocks = append(turn.Blocks, Block{Type: BlockText, Text: responseContent.String(), Signature: textSignature, Protocol: ClientTypeGeminiNative})
-	}
-	for i, tc := range toolCalls {
-		// Gemini requires each call's thought signature back on later turns.
-		turn.Blocks = append(turn.Blocks, Block{
-			Type: BlockToolCall, ToolCallID: tc.CallId, ToolName: tc.Name, ToolArgs: tc.Args,
-			Signature: functionCallParts[i].ThoughtSignature, Protocol: ClientTypeGeminiNative,
-		})
+	natives := make([]json.RawMessage, 0, len(modelParts))
+	for _, mp := range modelParts {
+		b := Block{Protocol: ClientTypeGeminiNative, Native: mp.raw, Signature: mp.sig}
+		switch {
+		case mp.text != nil:
+			fields := []jsonField{{"text", jsonString(mp.text.String())}}
+			if mp.sig != "" {
+				fields = append(fields, jsonField{"thoughtSignature", jsonString(mp.sig)})
+			}
+			native, err := patchObject(mp.raw, fields...)
+			if err != nil {
+				return nil, nil, err
+			}
+			b.Type, b.Text, b.Native = BlockText, mp.text.String(), native
+		case mp.call != nil:
+			// Gemini requires each call's thought signature back on later turns:
+			// the raw part carries it.
+			b.Type, b.ToolCallID, b.ToolName, b.ToolArgs = BlockToolCall, mp.call.CallId, mp.call.Name, mp.call.Args
+		default:
+			b.Type = BlockNative
+		}
+		turn.Blocks = append(turn.Blocks, b)
+		natives = append(natives, b.Native)
 	}
 
-	// The stream is an array of chunks; a response in the non-streaming format
-	// is synthesized for logging and legacy state recovery.
-	var parts []map[string]interface{}
-	if responseContent.Len() > 0 {
-		parts = append(parts, map[string]interface{}{"text": responseContent.String()})
-	}
-	for _, part := range functionCallParts {
-		syntheticPart := map[string]interface{}{"functionCall": part.FunctionCall}
-		if part.ThoughtSignature != "" {
-			syntheticPart["thoughtSignature"] = part.ThoughtSignature
-		}
-		parts = append(parts, syntheticPart)
-	}
+	// The stream is an array of chunks; a response in the non-streaming format,
+	// made of the parts as received, is synthesized for logging and legacy
+	// state recovery.
 	syntheticResponse, _ := json.Marshal(map[string]interface{}{
 		"candidates": []interface{}{
-			map[string]interface{}{"content": map[string]interface{}{"role": "model", "parts": parts}},
+			map[string]interface{}{"content": map[string]interface{}{"role": "model", "parts": natives}},
 		},
 	})
 
@@ -355,7 +402,6 @@ func (p geminiProtocol) readResponse(ctx context.Context, body io.Reader, stream
 	}, nil
 }
 
-// convertToolset converts a ToolSet to Gemini tools format
 func convertGeminiToolset(toolset *tools.ToolSet) []GeminiTool {
 	var geminiTools []GeminiTool
 	if toolset == nil {

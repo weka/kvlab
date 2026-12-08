@@ -105,7 +105,8 @@ func responsesUserContent(blocks []Block) []ResponsesContentPart {
 	return parts
 }
 
-// responsesInput renders turns as Responses API input items.
+// responsesInput renders turns as Responses API input items. Output items the
+// server produced go back exactly as received.
 func responsesInput(turns []Turn) []interface{} {
 	var input []interface{}
 	for _, t := range turns {
@@ -123,13 +124,19 @@ func responsesInput(turns []Turn) []interface{} {
 				input = append(input, ResponsesMessage{Role: "user", Content: parts})
 			}
 		case RoleAssistant:
-			if text := textOf(t.Blocks); text != "" {
-				input = append(input, ResponsesMessage{Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: text}}})
-			}
+			var text []Block
 			for _, b := range t.Blocks {
-				if b.Type == BlockToolCall {
+				switch {
+				case b.Protocol == ClientTypeOpenAIResponses && len(b.Native) > 0:
+					input = append(input, b.Native)
+				case b.Type == BlockText:
+					text = append(text, b)
+				case b.Type == BlockToolCall:
 					input = append(input, ResponsesFunctionCall{Type: "function_call", CallId: b.ToolCallID, Name: b.ToolName, Arguments: b.ToolArgs})
 				}
+			}
+			if text := textOf(text); text != "" {
+				input = append(input, ResponsesMessage{Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: text}}})
 			}
 		}
 	}
@@ -246,6 +253,7 @@ func (p openaiResponsesProtocol) readResponse(ctx context.Context, body io.Reade
 	var toolCalls []ToolCall
 	var usageData UsageData
 	var responseID string
+	var outputItems []json.RawMessage // the completed output, as the server sent it
 	itemToCallID := make(map[string]string)
 	completed := false
 
@@ -318,6 +326,14 @@ func (p openaiResponsesProtocol) readResponse(ctx context.Context, body io.Reade
 			if ev.Response == nil {
 				continue
 			}
+			var raw struct {
+				Response struct {
+					Output []json.RawMessage `json:"output"`
+				} `json:"response"`
+			}
+			if err := json.Unmarshal([]byte(data), &raw); err == nil {
+				outputItems = raw.Response.Output
+			}
 			// PromptTokens = non-cached input only (OpenAI includes cached in input_tokens).
 			if u := ev.Response.Usage; u != nil {
 				usageData.PromptTokens = u.InputTokens
@@ -360,27 +376,62 @@ func (p openaiResponsesProtocol) readResponse(ctx context.Context, body io.Reade
 
 	content := contentBuilder.String()
 	turn := &Turn{Role: RoleAssistant, ResponseID: responseID}
-	if content != "" {
-		turn.Blocks = append(turn.Blocks, Block{Type: BlockText, Text: content})
-	}
-	for _, tc := range toolCalls {
-		turn.Blocks = append(turn.Blocks, Block{Type: BlockToolCall, ToolCallID: tc.CallId, ToolName: tc.Name, ToolArgs: tc.Args})
+	if len(outputItems) > 0 {
+		// The turn is the server's output items, each kept raw, in order.
+		for _, raw := range outputItems {
+			var item struct {
+				Type      string                 `json:"type"`
+				Content   []ResponsesContentPart `json:"content"`
+				CallId    string                 `json:"call_id"`
+				Name      string                 `json:"name"`
+				Arguments string                 `json:"arguments"`
+			}
+			if err := json.Unmarshal(raw, &item); err != nil {
+				return nil, nil, fmt.Errorf("responses output item: %w", err)
+			}
+			b := Block{Type: BlockNative, Protocol: ClientTypeOpenAIResponses, Native: raw}
+			switch item.Type {
+			case "message":
+				b.Type = BlockText
+				for _, c := range item.Content {
+					if c.Type == "output_text" {
+						b.Text += c.Text
+					}
+				}
+			case "function_call":
+				b.Type, b.ToolCallID, b.ToolName, b.ToolArgs = BlockToolCall, item.CallId, item.Name, item.Arguments
+			}
+			turn.Blocks = append(turn.Blocks, b)
+		}
+	} else {
+		if content != "" {
+			turn.Blocks = append(turn.Blocks, Block{Type: BlockText, Text: content})
+		}
+		for _, tc := range toolCalls {
+			turn.Blocks = append(turn.Blocks, Block{Type: BlockToolCall, ToolCallID: tc.CallId, ToolName: tc.Name, ToolArgs: tc.Args})
+		}
 	}
 
 	// A response in the non-streaming output format, for logging.
-	outputItems := make([]map[string]interface{}, 0)
-	if content != "" {
-		outputItems = append(outputItems, map[string]interface{}{
-			"type":    "message",
-			"content": []map[string]interface{}{{"type": "output_text", "text": content}},
-		})
+	synthetic := make([]interface{}, 0)
+	if len(outputItems) > 0 {
+		for _, raw := range outputItems {
+			synthetic = append(synthetic, raw)
+		}
+	} else {
+		if content != "" {
+			synthetic = append(synthetic, map[string]interface{}{
+				"type":    "message",
+				"content": []map[string]interface{}{{"type": "output_text", "text": content}},
+			})
+		}
+		for _, tc := range toolCalls {
+			synthetic = append(synthetic, map[string]interface{}{
+				"type": "function_call", "call_id": tc.CallId, "name": tc.Name, "arguments": tc.Args,
+			})
+		}
 	}
-	for _, tc := range toolCalls {
-		outputItems = append(outputItems, map[string]interface{}{
-			"type": "function_call", "call_id": tc.CallId, "name": tc.Name, "arguments": tc.Args,
-		})
-	}
-	syntheticResponse, _ := json.Marshal(map[string]interface{}{"output": outputItems})
+	syntheticResponse, _ := json.Marshal(map[string]interface{}{"output": synthetic})
 
 	return turn, &Response{
 		Content:         content,

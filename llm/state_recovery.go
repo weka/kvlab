@@ -97,7 +97,9 @@ func appendTurn(conv *Conversation, role string, blocks []Block) {
 
 // --- Anthropic ---
 
-func decodeAnthropicBlocks(content json.RawMessage) ([]Block, error) {
+// decodeAnthropicBlocks decodes rendered content blocks. Blocks of an assistant
+// turn keep their raw form, so they are sent back exactly as before.
+func decodeAnthropicBlocks(content json.RawMessage, assistant bool) ([]Block, error) {
 	var text string
 	if json.Unmarshal(content, &text) == nil {
 		return []Block{{Type: BlockText, Text: text}}, nil
@@ -144,6 +146,11 @@ func decodeAnthropicBlocks(content json.RawMessage) ([]Block, error) {
 			blocks = append(blocks, Block{Type: BlockThinking, Text: cb.Thinking, Signature: cb.Signature, Protocol: ClientTypeAnthropic})
 		default:
 			blocks = append(blocks, Block{Type: BlockNative, Protocol: ClientTypeAnthropic, Native: append(json.RawMessage(nil), r...)})
+			continue
+		}
+		if assistant {
+			blocks[len(blocks)-1].Protocol = ClientTypeAnthropic
+			blocks[len(blocks)-1].Native = append(json.RawMessage(nil), r...)
 		}
 	}
 	return blocks, nil
@@ -193,7 +200,7 @@ func decodeAnthropicExchange(request, response json.RawMessage) (Conversation, e
 		conv.System = append(conv.System, SystemBlock{Content: text, Cache: len(s.CacheControl) > 0})
 	}
 	for _, m := range req.Messages {
-		blocks, err := decodeAnthropicBlocks(m.Content)
+		blocks, err := decodeAnthropicBlocks(m.Content, m.Role == RoleAssistant)
 		if err != nil {
 			return Conversation{}, err
 		}
@@ -207,7 +214,7 @@ func decodeAnthropicExchange(request, response json.RawMessage) (Conversation, e
 			return Conversation{}, fmt.Errorf("failed to unmarshal Anthropic response: %w", err)
 		}
 		if len(resp.Content) > 0 {
-			blocks, err := decodeAnthropicBlocks(resp.Content)
+			blocks, err := decodeAnthropicBlocks(resp.Content, true)
 			if err != nil {
 				return Conversation{}, err
 			}
@@ -317,38 +324,70 @@ func decodeOpenAIExchange(request, response json.RawMessage) (Conversation, erro
 
 // --- Gemini ---
 
-func decodeGeminiContent(conv *Conversation, msg GeminiMessage) {
+// rawGeminiContent is a rendered Gemini turn with its parts kept raw.
+type rawGeminiContent struct {
+	Role  string            `json:"role"`
+	Parts []json.RawMessage `json:"parts"`
+}
+
+// decodeGeminiContent decodes a rendered turn. Parts of a model turn keep their
+// raw form, so they are sent back exactly as before.
+func decodeGeminiContent(conv *Conversation, msg rawGeminiContent) error {
 	role := RoleUser
 	if msg.Role == "model" {
 		role = RoleAssistant
 	}
 	var blocks []Block
-	for _, p := range msg.Parts {
+	for _, raw := range msg.Parts {
+		var p struct {
+			Text             string            `json:"text"`
+			ThoughtSignature string            `json:"thoughtSignature"`
+			InlineData       *GeminiInlineData `json:"inlineData"`
+			FunctionCall     *struct {
+				Name string          `json:"name"`
+				Args json.RawMessage `json:"args"`
+			} `json:"functionCall"`
+			FunctionResult *GeminiFunctionResult `json:"functionResponse"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return fmt.Errorf("gemini part: %w", err)
+		}
+		var b Block
 		switch {
 		case p.Text != "":
-			blocks = append(blocks, Block{Type: BlockText, Text: p.Text, Signature: p.ThoughtSignature, Protocol: ClientTypeGeminiNative})
+			b = Block{Type: BlockText, Text: p.Text, Signature: p.ThoughtSignature}
 		case p.InlineData != nil:
 			data, err := base64.StdEncoding.DecodeString(p.InlineData.Data)
 			if err != nil {
-				continue
+				return fmt.Errorf("gemini inline data: %w", err)
 			}
-			t := BlockImage
+			b = Block{Type: BlockImage, MimeType: p.InlineData.MimeType, Data: data}
 			if !strings.HasPrefix(p.InlineData.MimeType, "image/") {
-				t = BlockFile
+				b.Type = BlockFile
 			}
-			blocks = append(blocks, Block{Type: t, MimeType: p.InlineData.MimeType, Data: data})
 		case p.FunctionCall != nil:
-			args, _ := json.Marshal(p.FunctionCall.Args)
-			blocks = append(blocks, Block{
-				Type: BlockToolCall, ToolName: p.FunctionCall.Name, ToolArgs: string(args),
-				Signature: p.ThoughtSignature, Protocol: ClientTypeGeminiNative,
-			})
+			args := string(p.FunctionCall.Args)
+			if args == "" || args == "null" {
+				args = "{}"
+			}
+			b = Block{Type: BlockToolCall, ToolName: p.FunctionCall.Name, ToolArgs: args, Signature: p.ThoughtSignature}
 		case p.FunctionResult != nil:
 			result, _ := p.FunctionResult.Response["result"].(string)
-			blocks = append(blocks, Block{Type: BlockToolResult, ToolName: p.FunctionResult.Name, Text: result})
+			b = Block{Type: BlockToolResult, ToolName: p.FunctionResult.Name, Text: result}
+		default:
+			if role != RoleAssistant {
+				continue
+			}
+			b = Block{Type: BlockNative}
 		}
+		if role == RoleAssistant {
+			b.Protocol = ClientTypeGeminiNative
+			b.Native = append(json.RawMessage(nil), raw...)
+		}
+		blocks = append(blocks, b)
 	}
 	appendTurn(conv, role, blocks)
+	return nil
 }
 
 // assignGeminiCallIDs gives decoded calls the per-turn IDs the client issues
@@ -392,7 +431,7 @@ func assignGeminiCallIDs(conv *Conversation) {
 
 func decodeGeminiExchange(request, response json.RawMessage) (Conversation, error) {
 	var req struct {
-		Contents          []GeminiMessage `json:"contents"`
+		Contents          []rawGeminiContent `json:"contents"`
 		SystemInstruction *struct {
 			Parts []struct {
 				Text string `json:"text"`
@@ -411,19 +450,23 @@ func decodeGeminiExchange(request, response json.RawMessage) (Conversation, erro
 		conv.System = decodeSystem(texts)
 	}
 	for _, c := range req.Contents {
-		decodeGeminiContent(&conv, c)
+		if err := decodeGeminiContent(&conv, c); err != nil {
+			return Conversation{}, err
+		}
 	}
 	if len(response) > 0 {
 		var resp struct {
 			Candidates []struct {
-				Content GeminiMessage `json:"content"`
+				Content rawGeminiContent `json:"content"`
 			} `json:"candidates"`
 		}
 		if err := json.Unmarshal(response, &resp); err != nil {
 			return Conversation{}, fmt.Errorf("failed to unmarshal Gemini response: %w", err)
 		}
 		if len(resp.Candidates) > 0 {
-			decodeGeminiContent(&conv, resp.Candidates[0].Content)
+			if err := decodeGeminiContent(&conv, resp.Candidates[0].Content); err != nil {
+				return Conversation{}, err
+			}
 		}
 	}
 	assignGeminiCallIDs(&conv)

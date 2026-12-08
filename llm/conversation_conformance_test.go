@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -593,5 +594,72 @@ func TestConformance_ConversationStateRecoversAcrossProtocols(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Whatever the server sent as the model's output goes back on later requests
+// exactly as received: block order, key order and argument key order.
+func TestConformance_ServerOutputIsReplayedVerbatim(t *testing.T) {
+	cases := []struct {
+		name   string
+		proto  wireProtocol
+		stream string
+		want   []string // compact JSON the next request must contain verbatim
+	}{
+		{
+			name:  "anthropic",
+			proto: anthropicProtocol{config: LLMConfig{Model: "m", MaxTokens: 10}},
+			stream: "data: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"text\":\"\",\"type\":\"text\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"name\":\"f\",\"id\":\"t1\",\"input\":{}}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"z\\\":1,\\\"a\\\":2}\"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+				"data: {\"type\":\"message_stop\"}\n\n",
+			want: []string{`{"text":"hi","type":"text"}`, `{"type":"tool_use","name":"f","id":"t1","input":{"z":1,"a":2}}`},
+		},
+		{
+			name:   "gemini",
+			proto:  geminiProtocol{config: LLMConfig{Model: "m"}},
+			stream: `[{"candidates":[{"content":{"role":"model","parts":[{"text":"he"}]}}]},{"candidates":[{"content":{"role":"model","parts":[{"text":"llo","thoughtSignature":"s1"},{"thoughtSignature":"s2","functionCall":{"args":{"z":1,"a":2},"name":"f"}}]}}]}]`,
+			want:   []string{`{"text":"hello","thoughtSignature":"s1"}`, `{"thoughtSignature":"s2","functionCall":{"args":{"z":1,"a":2},"name":"f"}}`},
+		},
+		{
+			name:  "openai-responses",
+			proto: openaiResponsesProtocol{config: LLMConfig{Model: "m"}},
+			stream: "data: {\"type\":\"response.completed\",\"response\":{\"output\":[" +
+				`{"type":"reasoning","id":"rs_1","summary":[]},` +
+				`{"type":"function_call","status":"completed","name":"f","call_id":"c1","arguments":"{\"z\":1,\"a\":2}","id":"fc_1"}` +
+				"]}}\n\n",
+			want: []string{`{"type":"reasoning","id":"rs_1","summary":[]}`, `{"type":"function_call","status":"completed","name":"f","call_id":"c1","arguments":"{\"z\":1,\"a\":2}","id":"fc_1"}`},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			turn, _, err := c.proto.readResponse(ctx, strings.NewReader(c.stream), streamSink{})
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			conv := Conversation{Turns: []Turn{
+				{Role: RoleUser, Blocks: []Block{{Type: BlockText, Text: "go"}}},
+				*turn,
+				{Role: RoleUser, Blocks: []Block{{Type: BlockToolResult, ToolCallID: turn.Blocks[len(turn.Blocks)-1].ToolCallID, Text: "r"}}},
+			}}
+			_, body, err := c.proto.newRequest(ctx, &conv, nil)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, body); err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(compact.String(), w) {
+					t.Errorf("next request does not carry %s verbatim:\n%s", w, compact.String())
+				}
+			}
+		})
 	}
 }

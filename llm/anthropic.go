@@ -82,6 +82,14 @@ func anthropicSystem(blocks []SystemBlock) []AnthropicSystemMessage {
 func anthropicContent(blocks []Block) []interface{} {
 	out := make([]interface{}, 0, len(blocks))
 	for _, b := range blocks {
+		if b.Protocol == ClientTypeAnthropic && len(b.Native) > 0 {
+			// A block Anthropic produced goes back exactly as it was received.
+			// An empty text block is the one exception: the API rejects it.
+			if b.Type != BlockText || b.Text != "" {
+				out = append(out, b.Native)
+			}
+			continue
+		}
 		switch b.Type {
 		case BlockText:
 			if b.Text != "" {
@@ -119,10 +127,6 @@ func anthropicContent(blocks []Block) []interface{} {
 			// Anthropic issued for it.
 			if b.Protocol == ClientTypeAnthropic && b.Signature != "" {
 				out = append(out, map[string]interface{}{"type": "thinking", "thinking": b.Text, "signature": b.Signature})
-			}
-		case BlockNative:
-			if b.Protocol == ClientTypeAnthropic && len(b.Native) > 0 {
-				out = append(out, b.Native)
 			}
 		}
 	}
@@ -216,6 +220,7 @@ func (p anthropicProtocol) readResponse(ctx context.Context, body io.Reader, str
 	var thinkingCharCount int
 	var builders []*strings.Builder
 	var contentBlocks []*ContentBlock
+	var natives []json.RawMessage // each block as the server sent it, completed at its stop event
 	complete := false
 
 	reader := bufio.NewReader(body)
@@ -270,9 +275,16 @@ func (p anthropicProtocol) readResponse(ctx context.Context, body io.Reader, str
 
 		switch event.Type {
 		case "content_block_start":
+			var start struct {
+				ContentBlock json.RawMessage `json:"content_block"`
+			}
+			if err := json.Unmarshal([]byte(data), &start); err != nil {
+				return nil, nil, fmt.Errorf("anthropic stream: malformed block start: %w", err)
+			}
 			block := event.ContentBlock
 			contentBlocks = append(contentBlocks, &block)
 			builders = append(builders, &strings.Builder{})
+			natives = append(natives, start.ContentBlock)
 		case "content_block_delta":
 			switch event.Delta.Type {
 			case "signature_delta":
@@ -290,17 +302,29 @@ func (p anthropicProtocol) readResponse(ctx context.Context, body io.Reader, str
 		case "content_block_stop":
 			block := contentBlocks[event.Index]
 			built := builders[event.Index].String()
+			var fields []jsonField
 			switch block.Type {
 			case "text":
 				block.Text = built
+				fields = append(fields, jsonField{"text", jsonString(built)})
 			case "thinking":
 				block.Thinking = built
+				fields = append(fields, jsonField{"thinking", jsonString(built)})
+				if block.Signature != "" {
+					fields = append(fields, jsonField{"signature", jsonString(block.Signature)})
+				}
 			case "tool_use", "server_tool_use":
-				if built == "" {
+				if built == "" || !json.Valid([]byte(built)) {
 					built = "{}"
 				}
 				block.Input = json.RawMessage(built)
+				fields = append(fields, jsonField{"input", json.RawMessage(built)})
 			}
+			native, err := patchObject(natives[event.Index], fields...)
+			if err != nil {
+				return nil, nil, fmt.Errorf("anthropic stream: %w", err)
+			}
+			natives[event.Index] = native
 		case "message_delta":
 			if event.Usage.OutputTokens > 0 {
 				usageData.CompletionTokens += event.Usage.OutputTokens
@@ -345,13 +369,14 @@ func (p anthropicProtocol) readResponse(ctx context.Context, body io.Reader, str
 	turn := &Turn{Role: RoleAssistant}
 	var toolCalls []ToolCall
 	var allText, allThinking strings.Builder
-	for _, block := range contentBlocks {
+	for i, block := range contentBlocks {
+		b := Block{Protocol: ClientTypeAnthropic, Native: natives[i]}
 		switch block.Type {
 		case "text":
-			turn.Blocks = append(turn.Blocks, Block{Type: BlockText, Text: block.Text})
+			b.Type, b.Text = BlockText, block.Text
 			allText.WriteString(block.Text)
 		case "thinking":
-			turn.Blocks = append(turn.Blocks, Block{Type: BlockThinking, Text: block.Thinking, Signature: block.Signature, Protocol: ClientTypeAnthropic})
+			b.Type, b.Text, b.Signature = BlockThinking, block.Thinking, block.Signature
 			if block.Thinking != "" {
 				if allThinking.Len() > 0 {
 					allThinking.WriteString("\n\n")
@@ -359,16 +384,13 @@ func (p anthropicProtocol) readResponse(ctx context.Context, body io.Reader, str
 				allThinking.WriteString(block.Thinking)
 			}
 		case "tool_use":
-			turn.Blocks = append(turn.Blocks, Block{Type: BlockToolCall, ToolCallID: block.Id, ToolName: block.Name, ToolArgs: string(block.Input)})
+			b.Type, b.ToolCallID, b.ToolName, b.ToolArgs = BlockToolCall, block.Id, block.Name, string(block.Input)
 			toolCalls = append(toolCalls, ToolCall{Name: block.Name, Args: string(block.Input), CallId: block.Id})
 		default:
-			// Server tool use and results, redacted thinking: passed back verbatim.
-			native, err := json.Marshal(block)
-			if err != nil {
-				return nil, nil, err
-			}
-			turn.Blocks = append(turn.Blocks, Block{Type: BlockNative, Protocol: ClientTypeAnthropic, Native: native})
+			// Server tool use and results, redacted thinking: no neutral form.
+			b.Type = BlockNative
 		}
+		turn.Blocks = append(turn.Blocks, b)
 	}
 
 	// Rough estimation: ~4 characters per reasoning token.
@@ -380,7 +402,7 @@ func (p anthropicProtocol) readResponse(ctx context.Context, body io.Reader, str
 
 	// The raw SSE stream is not valid JSON; a response in the non-streaming
 	// format is synthesized for logging and legacy state recovery.
-	syntheticResponse, _ := json.Marshal(map[string]interface{}{"content": contentBlocks})
+	syntheticResponse, _ := json.Marshal(map[string]interface{}{"content": natives})
 
 	return turn, &Response{
 		Content:         allText.String(),

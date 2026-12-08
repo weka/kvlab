@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -44,8 +45,8 @@ const (
 	BlockToolCall   BlockType = "tool_call"
 	BlockToolResult BlockType = "tool_result"
 	// BlockNative is provider-native content with no neutral equivalent (server
-	// tool use, redacted thinking). Only the protocol that produced it renders
-	// it; every other protocol leaves it out.
+	// tool use, redacted thinking, reasoning items). Only the protocol that
+	// produced it renders it; every other protocol leaves it out.
 	BlockNative BlockType = "native"
 )
 
@@ -72,8 +73,12 @@ type Block struct {
 	Signature string `json:"signature,omitempty"`
 	// Protocol is the wire protocol that produced provider-specific data on
 	// this block (Signature, Native).
-	Protocol ClientType      `json:"protocol,omitempty"`
-	Native   json.RawMessage `json:"native,omitempty"`
+	Protocol ClientType `json:"protocol,omitempty"`
+	// Native is the block exactly as the server sent it, key order included.
+	// The protocol named in Protocol sends it back verbatim, so later requests
+	// repeat the model's output the way the server represents it; every other
+	// protocol renders the block from its neutral fields.
+	Native json.RawMessage `json:"native,omitempty"`
 }
 
 // Clone returns a copy that shares no slices with c that a later append or
@@ -265,3 +270,64 @@ func systemTexts(blocks []SystemBlock) []string {
 // errNothingToSend is returned by Respond when it was given no tool results
 // and no messages.
 var errNothingToSend = fmt.Errorf("respond: no tool results or messages to send")
+
+// jsonField is one key of a JSON object and its raw value.
+type jsonField struct {
+	key   string
+	value json.RawMessage
+}
+
+// patchObject sets fields on a JSON object while keeping the object's own key
+// order: a key the object has keeps its position, a new key is appended in
+// the order given. It is how a block the server streamed in pieces is
+// completed without reordering what the server sent.
+func patchObject(obj json.RawMessage, fields ...jsonField) (json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, fmt.Errorf("patchObject: not a JSON object: %s", obj)
+	}
+	var ordered []jsonField
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		ordered = append(ordered, jsonField{key: tok.(string), value: value})
+	}
+	for _, f := range fields {
+		found := false
+		for i := range ordered {
+			if ordered[i].key == f.key {
+				ordered[i].value = f.value
+				found = true
+				break
+			}
+		}
+		if !found {
+			ordered = append(ordered, f)
+		}
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, f := range ordered {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		key, _ := json.Marshal(f.key)
+		buf.Write(key)
+		buf.WriteByte(':')
+		buf.Write(f.value)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// jsonString encodes s as a JSON string value.
+func jsonString(s string) json.RawMessage {
+	b, _ := json.Marshal(s)
+	return b
+}
