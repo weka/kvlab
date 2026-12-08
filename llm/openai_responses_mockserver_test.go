@@ -108,6 +108,15 @@ func TestOpenAIResponsesMockServer_UsageWithCachedTokens(t *testing.T) {
 	}
 }
 
+// lastResponseID is the server response ID the next request would chain on.
+func lastResponseID(client *OpenAiResponsesChat) string {
+	conv := client.Conversation()
+	if last, _ := conv.lastAssistant(); last != nil {
+		return last.ResponseID
+	}
+	return ""
+}
+
 func TestOpenAIResponsesMockServer_SetSystemBlocks(t *testing.T) {
 	srv := mockserver.NewOpenAIResponsesMockServer([]mockserver.OpenAIResponsesMockTurn{
 		{Content: "response with system"},
@@ -117,8 +126,8 @@ func TestOpenAIResponsesMockServer_SetSystemBlocks(t *testing.T) {
 	client := newOpenAIResponsesTestClient(srv.BaseURL)
 	client.SetSystemBlocks([]SystemBlock{{ID: "root", Content: "You are a helpful assistant.", Cache: true}})
 
-	if len(client.systemMessages) != 1 {
-		t.Errorf("expected 1 systemMessage, got %d", len(client.systemMessages))
+	if conv := client.Conversation(); len(conv.System) != 1 {
+		t.Errorf("expected 1 system block, got %d", len(conv.System))
 	}
 
 	resp, err := client.Request(context.Background(), []ContentPart{&TextContent{Text: "hello"}}, nil)
@@ -158,8 +167,8 @@ func TestOpenAIResponsesMockServer_ResponseIDChaining(t *testing.T) {
 	}
 
 	// After first response, client should have stored the response ID
-	if client.responseId != "resp_chain_001" {
-		t.Errorf("expected responseId='resp_chain_001', got %q", client.responseId)
+	if id := lastResponseID(client); id != "resp_chain_001" {
+		t.Errorf("expected responseId='resp_chain_001', got %q", id)
 	}
 
 	_, err = client.Request(ctx, []ContentPart{&TextContent{Text: "second"}}, nil)
@@ -295,13 +304,13 @@ func TestOpenAIResponsesMockServer_ClearHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first request failed: %v", err)
 	}
-	if client.responseId != "resp_001" {
-		t.Fatalf("expected responseId after first request, got %q", client.responseId)
+	if id := lastResponseID(client); id != "resp_001" {
+		t.Fatalf("expected responseId after first request, got %q", id)
 	}
 
 	client.ClearHistory()
-	if client.responseId != "" {
-		t.Errorf("expected empty responseId after ClearHistory, got %q", client.responseId)
+	if id := lastResponseID(client); id != "" {
+		t.Errorf("expected empty responseId after ClearHistory, got %q", id)
 	}
 
 	_, err = client.Request(ctx, []ContentPart{&TextContent{Text: "second"}}, nil)

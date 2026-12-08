@@ -148,18 +148,9 @@ func TestGeminiMockServer_ThoughtSignaturePreservedInHistory(t *testing.T) {
 		t.Errorf("expected 2 API calls, got %d", srv.CallCount())
 	}
 
-	// Verify the thought_signature was preserved in the history by inspecting
-	// the client's internal history.
-	found := false
-	for _, msg := range client.history {
-		for _, part := range msg.Parts {
-			if part.ThoughtSignature == thoughtSig {
-				found = true
-			}
-		}
-	}
-	if !found {
-		t.Errorf("thought_signature %q was not preserved in conversation history", thoughtSig)
+	// The second request must carry the function call back with its signature.
+	if !strings.Contains(string(srv.LastRequestBytes()), thoughtSig) {
+		t.Errorf("thought_signature %q was not sent back on the next turn:\n%s", thoughtSig, srv.LastRequestBytes())
 	}
 }
 
@@ -368,13 +359,9 @@ func TestGeminiMockServer_SetSystemBlocks(t *testing.T) {
 	client := newGeminiTestClient(srv.BaseURL)
 	client.SetSystemBlocks([]SystemBlock{{ID: "root", Content: systemPrompt, Cache: true}})
 
-	// History should be EMPTY — no fake turns added
-	if len(client.history) != 0 {
-		t.Fatalf("expected 0 history entries after SetSystemBlocks, got %d", len(client.history))
-	}
-	// systemParts should be set (with preamble prepended)
-	if len(client.systemParts) != 1 {
-		t.Errorf("expected 1 systemPart, got %d", len(client.systemParts))
+	// The system prompt is not a turn.
+	if conv := client.Conversation(); len(conv.Turns) != 0 || len(conv.System) != 1 {
+		t.Fatalf("expected 0 turns and 1 system block, got %d and %d", len(conv.Turns), len(conv.System))
 	}
 
 	ctx := context.Background()
@@ -414,10 +401,10 @@ func TestGeminiMockServer_SetSystemBlocks(t *testing.T) {
 		t.Errorf("expected system_instruction text %q, got %q", expectedText, partMap["text"])
 	}
 
-	// Verify ClearHistory also clears systemParts
+	// ClearHistory drops the turns and keeps the system prompt.
 	client.ClearHistory()
-	if len(client.systemParts) != 0 {
-		t.Errorf("expected systemParts cleared after ClearHistory, got %v", client.systemParts)
+	if conv := client.Conversation(); len(conv.Turns) != 0 || len(conv.System) != 1 {
+		t.Errorf("expected 0 turns and the system prompt after ClearHistory, got %d and %d", len(conv.Turns), len(conv.System))
 	}
 }
 

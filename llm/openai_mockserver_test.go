@@ -116,12 +116,9 @@ func TestOpenAIMockServer_SetSystemBlocks(t *testing.T) {
 	client := newOpenAITestClient(srv.BaseURL)
 	client.SetSystemBlocks([]SystemBlock{{ID: "root", Content: "You are a helpful assistant.", Cache: true}})
 
-	// History should have 1 system message (with preamble prepended)
-	if len(client.history) != 1 {
-		t.Fatalf("expected 1 history entry after SetSystemBlocks, got %d", len(client.history))
-	}
-	if client.history[0].Role != "system" {
-		t.Errorf("expected role 'system', got %q", client.history[0].Role)
+	// The system prompt is kept apart from the turns.
+	if conv := client.Conversation(); len(conv.Turns) != 0 || len(conv.System) != 1 {
+		t.Fatalf("expected 0 turns and 1 system block, got %d and %d", len(conv.Turns), len(conv.System))
 	}
 
 	resp, err := client.Request(context.Background(), []ContentPart{&TextContent{Text: "hello"}}, nil)

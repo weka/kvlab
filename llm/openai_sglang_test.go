@@ -2,8 +2,6 @@ package llm
 
 import (
 	"context"
-	"io"
-	"net/http"
 	"strings"
 	"testing"
 )
@@ -68,8 +66,7 @@ func TestOpenAIStreamParsesSGLangCachedTokensDetails(t *testing.T) {
 		`data: [DONE]`,
 		``,
 	}, "\n")
-	l := &OpenAiChat{}
-	resp, err := l.processStreamingResponse(context.Background(), &http.Response{Body: io.NopCloser(strings.NewReader(sse))}, nil)
+	_, resp, err := openaiChatProtocol{}.readResponse(context.Background(), strings.NewReader(sse), streamSink{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +84,7 @@ func TestOpenAIStreamParsesSGLangCachedTokensDetails(t *testing.T) {
 
 func TestOpenAIStreamWithoutSGLangDetails(t *testing.T) {
 	sse := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n"
-	l := &OpenAiChat{}
-	resp, err := l.processStreamingResponse(context.Background(), &http.Response{Body: io.NopCloser(strings.NewReader(sse))}, nil)
+	_, resp, err := openaiChatProtocol{}.readResponse(context.Background(), strings.NewReader(sse), streamSink{})
 	if err != nil {
 		t.Fatal(err)
 	}

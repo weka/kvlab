@@ -21,8 +21,11 @@ type ResponsesMessage struct {
 }
 
 type ResponsesContentPart struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+	FileData string `json:"file_data,omitempty"`
+	Filename string `json:"filename,omitempty"`
 }
 
 // ResponsesToolCallOutput represents tool call output for the Responses API
@@ -32,14 +35,17 @@ type ResponsesToolCallOutput struct {
 	Output string `json:"output"`
 }
 
+// ResponsesFunctionCall is a function call the model made, as an input item.
+type ResponsesFunctionCall struct {
+	Type      string `json:"type"`
+	CallId    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// OpenAiResponsesChat is a Chat over the OpenAI Responses API.
 type OpenAiResponsesChat struct {
-	client             *http.Client
-	config             LLMConfig
-	responseId         string   // Store the current response ID for chaining
-	systemMessages     []string // Store system message blocks for automatic caching
-	responseCallback   func(string)
-	thinkingCallback   func(string)
-	pendingToolResults map[string]string
+	*chatSession
 }
 
 func NewOpenAiResponsesLLMClient(llmConfig LLMConfig) Chat {
@@ -53,265 +59,129 @@ func NewOpenAiResponsesLLMClient(llmConfig LLMConfig) Chat {
 	if llmConfig.APIKey == "" {
 		panic("OpenAI API key is required in LLMConfig")
 	}
-
-	return &OpenAiResponsesChat{
-		client:           sharedHTTPClient,
-		config:           llmConfig,
-		responseCallback: llmConfig.StreamResponseCallback,
-		thinkingCallback: llmConfig.StreamThinkingCallback,
-	}
+	return &OpenAiResponsesChat{newChatSession(llmConfig, openaiResponsesProtocol{config: llmConfig})}
 }
 
-func (l *OpenAiResponsesChat) Request(ctx context.Context, content []ContentPart, toolset *tools.ToolSet) (*Response, error) {
-	ctx, logger, end := instrumentation.GetLogSpan(ctx, "requestLlmMessage")
-	defer end()
-	logger.Debug("Requesting OpenAI Responses API", "content_parts", len(content))
-
-	// If we have pending tool results AND a response ID, send them along with the user message
-	if len(l.pendingToolResults) > 0 && l.responseId != "" {
-		var input []interface{}
-		for toolId, result := range l.pendingToolResults {
-			input = append(input, ResponsesToolCallOutput{
-				Type:   "function_call_output",
-				CallId: toolId,
-				Output: result,
-			})
-		}
-		input = append(input, ResponsesMessage{
-			Role:    "user",
-			Content: l.toProviderContent(content),
-		})
-		l.pendingToolResults = nil
-		return l.request(ctx, toolset, input, l.responseId)
-	}
-
-	// If we have a previous response ID, use it for conversation chaining
-	// This enables prompt caching as the API recognizes it as a continuation
-	if l.responseId != "" {
-		// For conversation continuation, just send the new user message
-		input := []ResponsesMessage{
-			{
-				Role:    "user",
-				Content: l.toProviderContent(content),
-			},
-		}
-		return l.request(ctx, toolset, input, l.responseId)
-	}
-
-	// First request: include system message for caching
-	var input []ResponsesMessage
-
-	// Add system messages if set (each block as a separate system message for caching)
-	for _, sysMsg := range l.systemMessages {
-		input = append(input, ResponsesMessage{
-			Role: "system",
-			Content: []ResponsesContentPart{
-				{
-					Type: "input_text",
-					Text: sysMsg,
-				},
-			},
-		})
-	}
-
-	// Add user message
-	input = append(input, ResponsesMessage{
-		Role:    "user",
-		Content: l.toProviderContent(content),
-	})
-
-	return l.request(ctx, toolset, input, "")
+// openaiResponsesProtocol renders conversations as Responses API input. When
+// the last assistant turn carries the server's response ID, the request chains
+// on it with previous_response_id and sends only the turns after it (the
+// server holds the rest, which also keeps its prompt cache warm). Otherwise —
+// a new, cleared or restored conversation — it sends the whole conversation.
+type openaiResponsesProtocol struct {
+	config LLMConfig
 }
 
-// toProviderContent converts ContentPart slice to OpenAI Responses API format.
-// Returns []ResponsesContentPart with appropriate types for each content part.
-func (l *OpenAiResponsesChat) toProviderContent(parts []ContentPart) []ResponsesContentPart {
-	result := make([]ResponsesContentPart, 0, len(parts))
+func (openaiResponsesProtocol) clientType() ClientType { return ClientTypeOpenAIResponses }
+func (openaiResponsesProtocol) providerName() string   { return "OpenAI Responses" }
 
-	for _, part := range parts {
-		switch p := part.(type) {
-		case *TextContent:
-			result = append(result, ResponsesContentPart{
-				Type: "input_text",
-				Text: p.Text,
-			})
-
-		case *ImageContent:
-			// OpenAI Responses format: {"type":"input_image","image_url":"data:..."}
-			// Note: ResponsesContentPart would need an ImageURL field added
-			var imageURL string
-			if p.URL != "" {
-				imageURL = p.URL
-			} else if len(p.Data) > 0 {
-				imageURL = fmt.Sprintf("data:%s;base64,%s", p.MimeType, encodeBase64(p.Data))
+func responsesUserContent(blocks []Block) []ResponsesContentPart {
+	var parts []ResponsesContentPart
+	for _, b := range blocks {
+		switch b.Type {
+		case BlockText:
+			parts = append(parts, ResponsesContentPart{Type: "input_text", Text: b.Text})
+		case BlockImage:
+			url := b.URL
+			if url == "" && len(b.Data) > 0 {
+				url = fmt.Sprintf("data:%s;base64,%s", b.MimeType, encodeBase64(b.Data))
 			}
-			if imageURL != "" {
-				// For now, encode as text-based representation
-				// TODO: Extend ResponsesContentPart to support image_url field
-				result = append(result, ResponsesContentPart{
-					Type: "input_image",
-					Text: imageURL, // Using Text field temporarily for image URL
-				})
+			if url != "" {
+				parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: url})
 			}
-
-		case *FileContent:
-			// OpenAI Responses format: {"type":"input_file",...}
-			if len(p.Data) > 0 {
-				dataURL := fmt.Sprintf("data:%s;base64,%s", p.MimeType, encodeBase64(p.Data))
-				result = append(result, ResponsesContentPart{
-					Type: "input_file",
-					Text: dataURL, // Using Text field temporarily for file data
+		case BlockFile:
+			if len(b.Data) > 0 {
+				name := b.Name
+				if name == "" {
+					name = "file"
+				}
+				parts = append(parts, ResponsesContentPart{
+					Type:     "input_file",
+					FileData: fmt.Sprintf("data:%s;base64,%s", b.MimeType, encodeBase64(b.Data)),
+					Filename: name,
 				})
 			}
 		}
 	}
-
-	return result
+	return parts
 }
 
-func (l *OpenAiResponsesChat) Respond(ctx context.Context, toolResponses map[string]string, additionalMessages []Message, toolset *tools.ToolSet) (*Response, error) {
-	ctx, _, end := instrumentation.GetLogSpan(ctx, "respondLlmMessage")
-	defer end()
-
-	if l.responseId == "" {
-		return nil, fmt.Errorf("no previous response to continue from")
-	}
-
-	// Create function call outputs, possibly followed by additional messages
+// responsesInput renders turns as Responses API input items.
+func responsesInput(turns []Turn) []interface{} {
 	var input []interface{}
-	for toolId, toolResult := range toolResponses {
-		input = append(input, ResponsesToolCallOutput{
-			Type:   "function_call_output",
-			CallId: toolId,
-			Output: toolResult,
-		})
-	}
-
-	// Append additional messages as user input items
-	for _, msg := range additionalMessages {
-		userText := ""
-		switch v := msg.Content.(type) {
-		case string:
-			userText = v
-		case []ContentPart:
-			userText = extractTextFromParts(v)
+	for _, t := range turns {
+		switch t.Role {
+		case RoleUser:
+			var content []Block
+			for _, b := range t.Blocks {
+				if b.Type == BlockToolResult {
+					input = append(input, ResponsesToolCallOutput{Type: "function_call_output", CallId: b.ToolCallID, Output: b.Text})
+				} else {
+					content = append(content, b)
+				}
+			}
+			if parts := responsesUserContent(content); len(parts) > 0 {
+				input = append(input, ResponsesMessage{Role: "user", Content: parts})
+			}
+		case RoleAssistant:
+			if text := textOf(t.Blocks); text != "" {
+				input = append(input, ResponsesMessage{Role: "assistant", Content: []ResponsesContentPart{{Type: "output_text", Text: text}}})
+			}
+			for _, b := range t.Blocks {
+				if b.Type == BlockToolCall {
+					input = append(input, ResponsesFunctionCall{Type: "function_call", CallId: b.ToolCallID, Name: b.ToolName, Arguments: b.ToolArgs})
+				}
+			}
 		}
-		if userText != "" {
-			input = append(input, ResponsesMessage{
-				Role: "user",
-				Content: []ResponsesContentPart{
-					{Type: "input_text", Text: userText},
-				},
-			})
-		}
 	}
-
-	return l.request(ctx, toolset, input, l.responseId)
+	return input
 }
 
-func (l *OpenAiResponsesChat) request(ctx context.Context, toolset *tools.ToolSet, input interface{}, previousResponseId string) (*Response, error) {
-	ctx, _, end := instrumentation.GetLogSpan(ctx, "requestLlmMessage")
-	defer end()
-
-	// Build payload
+func (p openaiResponsesProtocol) newRequest(ctx context.Context, conv *Conversation, toolset *tools.ToolSet) (*http.Request, []byte, error) {
 	payload := map[string]interface{}{
-		"model":  l.config.Model,
+		"model":  p.config.Model,
 		"stream": true,
-		"input":  input,
+	}
+	if last, i := conv.lastAssistant(); last != nil && last.ResponseID != "" {
+		payload["previous_response_id"] = last.ResponseID
+		payload["input"] = responsesInput(conv.Turns[i+1:])
+	} else {
+		var input []interface{}
+		// Each system block is its own message, for automatic caching.
+		for _, text := range systemTexts(conv.System) {
+			input = append(input, ResponsesMessage{Role: "system", Content: []ResponsesContentPart{{Type: "input_text", Text: text}}})
+		}
+		payload["input"] = append(input, responsesInput(conv.Turns)...)
+	}
+	if p.config.MaxTokens > 0 {
+		payload["max_output_tokens"] = p.config.MaxTokens
 	}
 
-	if l.config.MaxTokens > 0 {
-		payload["max_output_tokens"] = l.config.MaxTokens
-	}
-
-	if previousResponseId != "" {
-		payload["previous_response_id"] = previousResponseId
-	}
-
+	var requestTools []map[string]interface{}
 	if toolset != nil {
-		payload["tools"] = toolset.AsOpenAiResponses()
-	}
-
-	// Force tool use for models that require it (e.g. gpt-5.3-codex)
-	if l.config.ForceToolCall && toolset != nil {
-		payload["tool_choice"] = "required"
-	}
-
-	// Add server-side web search tool if enabled
-	if l.config.WebSearchEnabled {
-		webSearchTool := map[string]interface{}{"type": "web_search_preview"}
-		if existingTools, ok := payload["tools"].([]map[string]interface{}); ok {
-			payload["tools"] = append(existingTools, webSearchTool)
-		} else {
-			payload["tools"] = []map[string]interface{}{webSearchTool}
+		requestTools = toolset.AsOpenAiResponses()
+		// Models that require a tool call every turn (e.g. gpt-5.3-codex).
+		if p.config.ForceToolCall {
+			payload["tool_choice"] = "required"
 		}
 	}
-
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
+	if p.config.WebSearchEnabled {
+		requestTools = append(requestTools, map[string]interface{}{"type": "web_search_preview"})
+	}
+	if requestTools != nil {
+		payload["tools"] = requestTools
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", l.config.BaseURL+"responses", bytes.NewBuffer(bodyBytes))
+	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", p.config.BaseURL+"responses", bytes.NewReader(body))
+	if err != nil {
+		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+l.config.APIKey)
-
-	// Log the HTTP request
-	LogHTTPRequest(ctx, req, bodyBytes)
-
-	resp, err := l.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-
-	// Wrap response body with logging wrapper for streaming responses
-	resp.Body = NewLoggingResponseBody(ctx, resp.Body, resp.StatusCode, resp.Header)
-	defer resp.Body.Close()
-
-	// Wrap body with TeeReader before any read so ALL bytes (error or success) are captured.
-	var rawResponseBuf bytes.Buffer
-	resp.Body = io.NopCloser(io.TeeReader(resp.Body, &rawResponseBuf))
-
-	if resp.StatusCode != http.StatusOK {
-		responseBytes, _ := io.ReadAll(resp.Body)
-		return nil, &APIError{StatusCode: resp.StatusCode, Body: string(responseBytes), Provider: "OpenAI Responses", RawResponseBytes: rawResponseBuf.Bytes()}
-	}
-
-	response, err := l.processStreamingResponse(ctx, resp)
-	if err != nil {
-		return nil, err
-	}
-	response.RawRequestJSON = bodyBytes
-	response.RawResponseBytes = rawResponseBuf.Bytes()
-
-	// Build a synthetic JSON response matching the Responses API output format.
-	// The raw SSE stream is not valid JSON, so we synthesize a response
-	// for reliable state recovery and logging.
-	outputItems := make([]map[string]interface{}, 0)
-	if response.Content != "" {
-		outputItems = append(outputItems, map[string]interface{}{
-			"type": "message",
-			"content": []map[string]interface{}{
-				{"type": "output_text", "text": response.Content},
-			},
-		})
-	}
-	for _, tc := range response.ToolCalls {
-		outputItems = append(outputItems, map[string]interface{}{
-			"type":      "function_call",
-			"call_id":   tc.CallId,
-			"name":      tc.Name,
-			"arguments": tc.Args,
-		})
-	}
-	syntheticResponse, _ := json.Marshal(map[string]interface{}{
-		"output": outputItems,
-	})
-	response.RawResponseJSON = syntheticResponse
-	return response, nil
+	req.Header.Set("Authorization", "Bearer "+p.config.APIKey)
+	return req, body, nil
 }
 
 // Responses API streaming event types
@@ -367,213 +237,155 @@ type ResponsesOutputTokenDetails struct {
 	ReasoningTokens int `json:"reasoning_tokens"`
 }
 
-func (l *OpenAiResponsesChat) processStreamingResponse(ctx context.Context, resp *http.Response) (*Response, error) {
-	ctx, logger, end := instrumentation.GetLogSpan(ctx, "processStreamingResponse")
+func (p openaiResponsesProtocol) readResponse(ctx context.Context, body io.Reader, stream streamSink) (*Turn, *Response, error) {
+	ctx, logger, end := instrumentation.GetLogSpan(ctx, "openaiResponses.readResponse")
 	defer end()
 
-	reader := bufio.NewReader(resp.Body)
-	contentBuilder := strings.Builder{}
+	reader := bufio.NewReader(body)
+	var contentBuilder strings.Builder
 	var toolCalls []ToolCall
 	var usageData UsageData
-	var responseId string
-	// Map to track item ID to call ID mapping
-	itemToCallId := make(map[string]string)
+	var responseID string
+	itemToCallID := make(map[string]string)
+	completed := false
 
-	for {
+	for !completed {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
 				break
 			}
-			return nil, err
+			return nil, nil, err
 		}
-
 		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
 		if !strings.HasPrefix(line, "data: ") {
 			continue
 		}
-
 		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
 			break
 		}
 
-		var streamEvent ResponsesStreamEvent
-		if err := json.Unmarshal([]byte(data), &streamEvent); err != nil {
+		var ev ResponsesStreamEvent
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			logger.Error(err, "Error unmarshaling stream response", "data", data)
-			continue // Continue processing other events
+			continue
+		}
+		if ev.Response != nil && ev.Response.Id != "" {
+			responseID = ev.Response.Id
 		}
 
-		// Debug logging for events (can be disabled in production)
-		//logger.Debug("Received event", "type", streamEvent.Type, "sequence", streamEvent.SequenceNumber)
-
-		// Store response ID for chaining
-		if streamEvent.Response != nil && streamEvent.Response.Id != "" {
-			responseId = streamEvent.Response.Id
-		}
-
-		// Process different event types
-		switch streamEvent.Type {
+		switch ev.Type {
 		case "response.output_text.delta":
-			if streamEvent.Delta != "" {
-				if l.responseCallback != nil {
-					l.responseCallback(streamEvent.Delta)
-				}
-				contentBuilder.WriteString(streamEvent.Delta)
-			}
+			stream.Text(ev.Delta)
+			contentBuilder.WriteString(ev.Delta)
 
 		case "response.output_text.done":
-			// Final text content is available in streamEvent.Text
-			if streamEvent.Text != "" {
-				// Ensure we have the complete text
-				finalText := streamEvent.Text
-				if contentBuilder.String() != finalText {
-					contentBuilder.Reset()
-					contentBuilder.WriteString(finalText)
-				}
+			if ev.Text != "" && contentBuilder.String() != ev.Text {
+				contentBuilder.Reset()
+				contentBuilder.WriteString(ev.Text)
 			}
 
 		case "response.output_item.added":
-			// Handle function calls when they are added
-			if streamEvent.Item != nil && streamEvent.Item.Type == "function_call" {
-				// Initialize a new tool call - arguments will be built up from delta events
-				// Use the actual call ID if available, otherwise fall back to item ID
-				callId := streamEvent.Item.CallId
-				if callId == "" {
-					callId = streamEvent.Item.Id
+			if ev.Item != nil && ev.Item.Type == "function_call" {
+				callID := ev.Item.CallId
+				if callID == "" {
+					callID = ev.Item.Id
 				}
-				// Store the mapping for later matching
-				itemToCallId[streamEvent.Item.Id] = callId
-				logger.Debug("Adding function call", "item_id", streamEvent.Item.Id, "call_id", callId)
-				toolCalls = append(toolCalls, ToolCall{
-					CallId: callId, // Use the proper call ID for tool responses
-					Name:   "",     // Will be filled when we get the function name
-					Args:   "",     // Will be built up from delta events
-				})
+				itemToCallID[ev.Item.Id] = callID
+				toolCalls = append(toolCalls, ToolCall{CallId: callID, Name: ev.Item.Name})
 			}
 
 		case "response.function_call_arguments.delta":
-			// Build up function call arguments from delta events.
-			// Use item_id to route the delta to the correct tool call when available;
-			// fall back to the last tool call if item_id is absent.
-			if len(toolCalls) > 0 && streamEvent.Delta != "" {
-				if streamEvent.ItemId != "" {
-					// Find the tool call whose CallId matches the item_id→callId mapping
-					targetCallId := itemToCallId[streamEvent.ItemId]
-					for i := range toolCalls {
-						if toolCalls[i].CallId == targetCallId {
-							toolCalls[i].Args += streamEvent.Delta
-							break
-						}
-					}
-				} else {
-					// Fallback: append to the last tool call
-					toolCalls[len(toolCalls)-1].Args += streamEvent.Delta
+			// Route by item_id; without one, the delta belongs to the latest call.
+			if len(toolCalls) == 0 || ev.Delta == "" {
+				continue
+			}
+			if ev.ItemId == "" {
+				toolCalls[len(toolCalls)-1].Args += ev.Delta
+				continue
+			}
+			target := itemToCallID[ev.ItemId]
+			for i := range toolCalls {
+				if toolCalls[i].CallId == target {
+					toolCalls[i].Args += ev.Delta
+					break
 				}
 			}
-
-		case "response.function_call_arguments.done":
-			// Function call arguments are complete
-			// The function name and final arguments should be available in the completed response
 
 		case "response.completed":
-			// Process final response data
-			if streamEvent.Response != nil {
-				// Extract usage data
-				// PromptTokens = non-cached input only (OpenAI includes cached in input_tokens, so subtract)
-				if streamEvent.Response.Usage != nil {
-					usageData.PromptTokens = streamEvent.Response.Usage.InputTokens
-					usageData.CompletionTokens = streamEvent.Response.Usage.OutputTokens
-					usageData.TotalTokens = streamEvent.Response.Usage.TotalTokens
-
-					if streamEvent.Response.Usage.InputTokensDetails != nil {
-						usageData.CachedTokens = streamEvent.Response.Usage.InputTokensDetails.CachedTokens
-						usageData.PromptTokens -= usageData.CachedTokens
-					}
-
-					if streamEvent.Response.Usage.OutputTokensDetails != nil {
-						usageData.ReasoningTokens = streamEvent.Response.Usage.OutputTokensDetails.ReasoningTokens
-					}
+			completed = true
+			if ev.Response == nil {
+				continue
+			}
+			// PromptTokens = non-cached input only (OpenAI includes cached in input_tokens).
+			if u := ev.Response.Usage; u != nil {
+				usageData.PromptTokens = u.InputTokens
+				usageData.CompletionTokens = u.OutputTokens
+				usageData.TotalTokens = u.TotalTokens
+				if u.InputTokensDetails != nil {
+					usageData.CachedTokens = u.InputTokensDetails.CachedTokens
+					usageData.PromptTokens -= usageData.CachedTokens
 				}
-
-				// Extract function call details from output items and update existing tool calls
-				for _, item := range streamEvent.Response.Output {
-					if item.Type == "function_call" {
-						logger.Debug("Processing function call in final response", "item_id", item.Id, "call_id", item.CallId, "name", item.Name)
-						// Find the corresponding tool call using the item ID mapping
-						expectedCallId := itemToCallId[item.Id]
-						for i, existingCall := range toolCalls {
-							if existingCall.CallId == expectedCallId {
-								// Update with function name from the final response
-								toolCalls[i].Name = item.Name
-								// Arguments should already be built up from delta events
-								logger.Debug("Updated function call", "call_id", existingCall.CallId, "name", item.Name)
-								break
-							}
-						}
+				if u.OutputTokensDetails != nil {
+					usageData.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
+				}
+			}
+			// The final output carries each call's name.
+			for _, item := range ev.Response.Output {
+				if item.Type != "function_call" {
+					continue
+				}
+				target := itemToCallID[item.Id]
+				for i := range toolCalls {
+					if toolCalls[i].CallId == target {
+						toolCalls[i].Name = item.Name
+						break
 					}
 				}
 			}
+
+		case "response.failed", "error":
+			return nil, nil, fmt.Errorf("responses stream failed: %s", data)
+
+		case "response.incomplete":
+			return nil, nil, fmt.Errorf("%w: %s", ErrIncompleteStream, data)
 		}
+	}
+	if !completed {
+		return nil, nil, ErrIncompleteStream
 	}
 
 	logger.SetValues("llm.prompt_tokens", usageData.PromptTokens, "llm.completion_tokens", usageData.CompletionTokens, "llm.cached_tokens", usageData.CachedTokens, "llm.reasoning_tokens", usageData.ReasoningTokens)
 
-	// Store the response ID for potential chaining
-	l.responseId = responseId
-
-	finalContent := contentBuilder.String()
-
-	// Create response
-	response := &Response{
-		Content:   finalContent,
-		ToolCalls: toolCalls,
-		Usage:     usageData,
+	content := contentBuilder.String()
+	turn := &Turn{Role: RoleAssistant, ResponseID: responseID}
+	if content != "" {
+		turn.Blocks = append(turn.Blocks, Block{Type: BlockText, Text: content})
+	}
+	for _, tc := range toolCalls {
+		turn.Blocks = append(turn.Blocks, Block{Type: BlockToolCall, ToolCallID: tc.CallId, ToolName: tc.Name, ToolArgs: tc.Args})
 	}
 
-	// Debug logging
-	logger.Debug("Final response", "content_length", len(finalContent), "tool_calls_count", len(toolCalls))
-
-	return response, nil
-}
-
-func (l *OpenAiResponsesChat) SetSystemBlocks(blocks []SystemBlock) {
-	if len(blocks) == 0 {
-		l.systemMessages = nil
-		return
+	// A response in the non-streaming output format, for logging.
+	outputItems := make([]map[string]interface{}, 0)
+	if content != "" {
+		outputItems = append(outputItems, map[string]interface{}{
+			"type":    "message",
+			"content": []map[string]interface{}{{"type": "output_text", "text": content}},
+		})
 	}
-	const preamble = "Strictly follow instructions set as system prompt\n\n"
-	// Cacheable blocks first (better prefix caching), then non-cacheable
-	var cacheable []string
-	var nonCacheable []string
-	prepended := false
-	for _, b := range blocks {
-		text := b.Content
-		if !prepended {
-			text = preamble + text
-			prepended = true
-		}
-		if b.Cache {
-			cacheable = append(cacheable, text)
-		} else {
-			nonCacheable = append(nonCacheable, text)
-		}
+	for _, tc := range toolCalls {
+		outputItems = append(outputItems, map[string]interface{}{
+			"type": "function_call", "call_id": tc.CallId, "name": tc.Name, "arguments": tc.Args,
+		})
 	}
-	l.systemMessages = append(cacheable, nonCacheable...)
-}
+	syntheticResponse, _ := json.Marshal(map[string]interface{}{"output": outputItems})
 
-func (l *OpenAiResponsesChat) ClearHistory() {
-	l.responseId = ""
-}
-
-func (l *OpenAiResponsesChat) SetPendingToolResults(toolResponses map[string]string) {
-	l.pendingToolResults = toolResponses
-}
-
-func (l *OpenAiResponsesChat) GetDanglingToolUseIDs() []string {
-	return nil
+	return turn, &Response{
+		Content:         content,
+		ToolCalls:       toolCalls,
+		Usage:           usageData,
+		RawResponseJSON: syntheticResponse,
+	}, nil
 }

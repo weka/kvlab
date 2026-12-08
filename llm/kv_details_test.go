@@ -3,8 +3,6 @@ package llm
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -70,8 +68,7 @@ func TestOpenAIStreamParsesKVDetails(t *testing.T) {
 		`data: {"id":"c","choices":[],"usage":` + usage + `}`, ``,
 		`data: [DONE]`, ``,
 	}, "\n")
-	l := &OpenAiChat{}
-	resp, err := l.processStreamingResponse(context.Background(), &http.Response{Body: io.NopCloser(strings.NewReader(sse))}, nil)
+	_, resp, err := openaiChatProtocol{}.readResponse(context.Background(), strings.NewReader(sse), streamSink{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,14 +27,15 @@ func LogHTTPRequest(ctx context.Context, req *http.Request, body []byte) {
 	_, logger, end := instrumentation.GetLogSpan(ctx, "http_request")
 	defer end()
 
-	// Redact authorization header for security
+	// Credentials are redacted, showing only a prefix and suffix.
 	headers := make(map[string]string)
 	for key, values := range req.Header {
-		if strings.ToLower(key) == "authorization" {
-			// Redact API key, show only prefix and suffix
-			redacted := redactAPIKey(values[0])
-			headers[key] = redacted
-		} else {
+		switch strings.ToLower(key) {
+		case "authorization":
+			headers[key] = redactAPIKey(values[0])
+		case "x-api-key", "x-goog-api-key":
+			headers[key] = strings.TrimPrefix(redactAPIKey("key "+values[0]), "key ")
+		default:
 			headers[key] = strings.Join(values, ", ")
 		}
 	}

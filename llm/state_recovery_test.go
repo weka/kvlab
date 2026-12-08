@@ -37,7 +37,7 @@ func TestRecoverProviderHistory_EmptyState(t *testing.T) {
 
 func TestRecoverAnthropicHistory(t *testing.T) {
 	ctx := context.Background()
-	client := &AnthropicLLMClient{history: make([]Message, 0)}
+	client := NewAnthropicLLMClient(testConfig("http://unused")).(*AnthropicLLMClient)
 
 	// Simulate the last exchange: request has full 3-message history.
 	req, _ := json.Marshal(map[string]interface{}{
@@ -69,25 +69,15 @@ func TestRecoverAnthropicHistory(t *testing.T) {
 	}
 
 	// 3 msgs from request + 1 assistant from response = 4
-	if len(client.history) != 4 {
-		t.Fatalf("expected 4 messages, got %d", len(client.history))
-	}
-	for i, role := range []string{"user", "assistant", "user", "assistant"} {
-		if client.history[i].Role != role {
-			t.Errorf("history[%d].Role = %q, want %q", i, client.history[i].Role, role)
-		}
-	}
-	if len(client.systemBlocks) == 0 || client.systemBlocks[0].Text != "You are helpful." {
-		got := ""
-		if len(client.systemBlocks) > 0 {
-			got = client.systemBlocks[0].Text
-		}
-		t.Errorf("system prompt = %q, want %q", got, "You are helpful.")
+	conv := client.Conversation()
+	assertRoles(t, conv, RoleUser, RoleAssistant, RoleUser, RoleAssistant)
+	if len(conv.System) == 0 || conv.System[0].Content != "You are helpful." {
+		t.Errorf("system prompt = %+v, want %q", conv.System, "You are helpful.")
 	}
 }
 
 func TestRecoverAnthropicHistory_ToolUse(t *testing.T) {
-	client := &AnthropicLLMClient{history: make([]Message, 0)}
+	client := NewAnthropicLLMClient(testConfig("http://unused")).(*AnthropicLLMClient)
 
 	req, _ := json.Marshal(map[string]interface{}{
 		"messages": []interface{}{
@@ -105,19 +95,18 @@ func TestRecoverAnthropicHistory_ToolUse(t *testing.T) {
 	if err := RecoverProviderHistory(context.Background(), client, state); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(client.history) != 2 {
-		t.Fatalf("expected 2 messages, got %d", len(client.history))
-	}
-	assistantContent, ok := client.history[1].Content.([]interface{})
-	if !ok || len(assistantContent) != 2 {
-		t.Errorf("expected 2 content blocks in assistant message")
+	conv := client.Conversation()
+	assertRoles(t, conv, RoleUser, RoleAssistant)
+	blocks := conv.Turns[1].Blocks
+	if len(blocks) != 2 || blocks[1].Type != BlockToolCall || blocks[1].ToolCallID != "toolu_01ABC" || blocks[1].ToolArgs != `{"expr":"2+2"}` {
+		t.Errorf("assistant blocks = %+v, want text + calculator call", blocks)
 	}
 }
 
 // ---- OpenAI ----
 
 func TestRecoverOpenAIHistory(t *testing.T) {
-	client := &OpenAiChat{history: make([]OpenaiMessage, 0)}
+	client := NewOpenAiLLMClient(testConfig("http://unused")).(*OpenAiChat)
 
 	req, _ := json.Marshal(map[string]interface{}{
 		"messages": []interface{}{
@@ -138,18 +127,11 @@ func TestRecoverOpenAIHistory(t *testing.T) {
 	if err := RecoverProviderHistory(context.Background(), client, state); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(client.history) != 4 {
-		t.Fatalf("expected 4 messages, got %d", len(client.history))
-	}
-	for i, role := range []string{"user", "assistant", "user", "assistant"} {
-		if client.history[i].Role != role {
-			t.Errorf("history[%d].Role = %q, want %q", i, client.history[i].Role, role)
-		}
-	}
+	assertRoles(t, client.Conversation(), RoleUser, RoleAssistant, RoleUser, RoleAssistant)
 }
 
 func TestRecoverOpenAIHistory_ToolCalls(t *testing.T) {
-	client := &OpenAiChat{history: make([]OpenaiMessage, 0)}
+	client := NewOpenAiLLMClient(testConfig("http://unused")).(*OpenAiChat)
 
 	req, _ := json.Marshal(map[string]interface{}{
 		"messages": []interface{}{
@@ -177,21 +159,20 @@ func TestRecoverOpenAIHistory_ToolCalls(t *testing.T) {
 	if err := RecoverProviderHistory(context.Background(), client, state); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(client.history) != 2 {
-		t.Fatalf("expected 2 messages, got %d", len(client.history))
+	conv := client.Conversation()
+	assertRoles(t, conv, RoleUser, RoleAssistant)
+	if ids := client.GetDanglingToolUseIDs(); len(ids) != 1 || ids[0] != "call_abc" {
+		t.Fatalf("dangling calls = %v, want [call_abc]", ids)
 	}
-	if len(client.history[1].FunctionCall) != 1 {
-		t.Fatalf("expected 1 tool call on assistant message")
-	}
-	if client.history[1].FunctionCall[0].Function.Name != "read_file" {
-		t.Errorf("tool call name = %q, want read_file", client.history[1].FunctionCall[0].Function.Name)
+	if b := conv.Turns[1].Blocks[0]; b.ToolName != "read_file" {
+		t.Errorf("tool call name = %q, want read_file", b.ToolName)
 	}
 }
 
 // ---- Gemini ----
 
 func TestRecoverGeminiHistory(t *testing.T) {
-	client := &GeminiLLMClient{history: make([]GeminiMessage, 0)}
+	client := NewGeminiLLMClient(testConfig("http://unused")).(*GeminiLLMClient)
 
 	req, _ := json.Marshal(map[string]interface{}{
 		"contents": []interface{}{
@@ -215,14 +196,7 @@ func TestRecoverGeminiHistory(t *testing.T) {
 	if err := RecoverProviderHistory(context.Background(), client, state); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(client.history) != 4 {
-		t.Fatalf("expected 4 messages, got %d", len(client.history))
-	}
-	for i, role := range []string{"user", "model", "user", "model"} {
-		if client.history[i].Role != role {
-			t.Errorf("history[%d].Role = %q, want %q", i, client.history[i].Role, role)
-		}
-	}
+	assertRoles(t, client.Conversation(), RoleUser, RoleAssistant, RoleUser, RoleAssistant)
 }
 
 // ---- OpenAI Responses (stateless) ----
@@ -248,6 +222,18 @@ func TestRecoverProviderHistory_UnsupportedClientType(t *testing.T) {
 	err := RecoverProviderHistory(context.Background(), &mockChatForRecovery{}, state)
 	if err == nil {
 		t.Error("expected error for unsupported client type")
+	}
+}
+
+func assertRoles(t *testing.T, conv Conversation, roles ...string) {
+	t.Helper()
+	if len(conv.Turns) != len(roles) {
+		t.Fatalf("expected %d turns, got %d: %+v", len(roles), len(conv.Turns), conv.Turns)
+	}
+	for i, role := range roles {
+		if conv.Turns[i].Role != role {
+			t.Errorf("turn %d role = %q, want %q", i, conv.Turns[i].Role, role)
+		}
 	}
 }
 

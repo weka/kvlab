@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/weka/go-weka-observability/instrumentation"
@@ -40,13 +41,10 @@ type OpenaiMessage struct {
 	FunctionCall []OpenAIFunctionCall `json:"tool_calls,omitempty"`
 }
 
+// OpenAiChat is a Chat over the OpenAI Chat Completions API and the servers
+// compatible with it (vLLM, SGLang, OpenRouter, Groq).
 type OpenAiChat struct {
-	client             *http.Client
-	config             LLMConfig
-	history            []OpenaiMessage
-	responseCallback   func(string)
-	thinkingCallback   func(string)
-	pendingToolResults map[string]string
+	*chatSession
 }
 
 func NewOpenAiLLMClient(llmConfig LLMConfig) Chat {
@@ -60,257 +58,267 @@ func NewOpenAiLLMClient(llmConfig LLMConfig) Chat {
 	if llmConfig.APIKey == "" {
 		panic("OpenAI API key is required in LLMConfig")
 	}
-
-	return &OpenAiChat{
-		client:           sharedHTTPClient,
-		config:           llmConfig,
-		history:          make([]OpenaiMessage, 0),
-		responseCallback: llmConfig.StreamResponseCallback,
-		thinkingCallback: llmConfig.StreamThinkingCallback,
-	}
+	return &OpenAiChat{newChatSession(llmConfig, openaiChatProtocol{config: llmConfig})}
 }
 
-func (l *OpenAiChat) Request(ctx context.Context, content []ContentPart, toolset *tools.ToolSet) (*Response, error) {
-	ctx, logger, end := instrumentation.GetLogSpan(ctx, "requestLlmMessage")
-	defer end()
-	logger.Debug("Requesting OpenAI", "content_parts", len(content))
-
-	if len(l.pendingToolResults) > 0 {
-		for toolId, result := range l.pendingToolResults {
-			l.history = append(l.history, OpenaiMessage{
-				Role:       "tool",
-				ToolCallId: toolId,
-				Content:    result,
-			})
-		}
-		l.pendingToolResults = nil
-	}
-
-	// Convert content parts to OpenAI format
-	convertedContent := l.toProviderContent(content)
-
-	l.history = append(l.history, OpenaiMessage{
-		Role:    "user",
-		Content: convertedContent,
-	})
-
-	return l.request(ctx, toolset, nil)
+// openaiChatProtocol renders conversations as Chat Completions requests.
+type openaiChatProtocol struct {
+	config LLMConfig
 }
 
-// toProviderContent converts ContentPart slice to OpenAI Chat format.
-// For text-only content, returns a simple string.
-// For multi-modal content, returns a JSON-compatible structure.
-func (l *OpenAiChat) toProviderContent(parts []ContentPart) interface{} {
-	// If only one text part, return as string for backward compatibility
-	if len(parts) == 1 {
-		if textPart, ok := parts[0].(*TextContent); ok {
-			return textPart.Text
-		}
+func (openaiChatProtocol) clientType() ClientType { return ClientTypeOpenAI }
+func (openaiChatProtocol) providerName() string   { return "OpenAI" }
+
+// openaiUserContent renders user content: a lone text block as a plain string
+// (what every compatible server accepts), anything else as a content array.
+func openaiUserContent(blocks []Block) interface{} {
+	if len(blocks) == 1 && blocks[0].Type == BlockText {
+		return blocks[0].Text
 	}
-
-	// Multi-modal content: build array of content objects
-	contentArray := make([]map[string]interface{}, 0, len(parts))
-
-	for _, part := range parts {
-		switch p := part.(type) {
-		case *TextContent:
-			contentArray = append(contentArray, map[string]interface{}{
-				"type": "text",
-				"text": p.Text,
-			})
-
-		case *ImageContent:
-			// OpenAI Chat format: {"type":"image_url","image_url":{"url":"data:mime;base64,..."}}
-			var imageURL string
-			if p.URL != "" {
-				imageURL = p.URL
-			} else if len(p.Data) > 0 {
-				// Encode as base64 data URL
-				imageURL = fmt.Sprintf("data:%s;base64,%s", p.MimeType, encodeBase64(p.Data))
+	parts := make([]map[string]interface{}, 0, len(blocks))
+	for _, b := range blocks {
+		switch b.Type {
+		case BlockText:
+			parts = append(parts, map[string]interface{}{"type": "text", "text": b.Text})
+		case BlockImage:
+			url := b.URL
+			if url == "" && len(b.Data) > 0 {
+				url = fmt.Sprintf("data:%s;base64,%s", b.MimeType, encodeBase64(b.Data))
 			}
-			if imageURL != "" {
-				contentArray = append(contentArray, map[string]interface{}{
-					"type": "image_url",
-					"image_url": map[string]interface{}{
-						"url": imageURL,
-					},
-				})
+			if url != "" {
+				parts = append(parts, map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": url}})
 			}
-
-		case *FileContent:
-			// OpenAI supports PDFs via base64 encoding in the same way as images
-			if len(p.Data) > 0 {
-				dataURL := fmt.Sprintf("data:%s;base64,%s", p.MimeType, encodeBase64(p.Data))
-				contentArray = append(contentArray, map[string]interface{}{
-					"type": "image_url",
-					"image_url": map[string]interface{}{
-						"url": dataURL,
-					},
-				})
+		case BlockFile:
+			// PDFs go the same way as images, as a base64 data URL.
+			if len(b.Data) > 0 {
+				url := fmt.Sprintf("data:%s;base64,%s", b.MimeType, encodeBase64(b.Data))
+				parts = append(parts, map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": url}})
 			}
 		}
 	}
-
-	return contentArray
+	return parts
 }
 
-func (l *OpenAiChat) Respond(ctx context.Context, toolResponses map[string]string, additionalMessages []Message, toolset *tools.ToolSet) (*Response, error) {
-	ctx, logger, end := instrumentation.GetLogSpan(ctx, "respondLlmMessage")
-	defer end()
-
-	// Check if the last message in history is from the assistant and has tool calls
-	if len(l.history) == 0 {
-		return nil, fmt.Errorf("no history to respond to")
+// openaiMessages renders the conversation as Chat Completions messages. Tool
+// results become "tool" messages ahead of the user content of their turn.
+func openaiMessages(conv *Conversation) []OpenaiMessage {
+	var msgs []OpenaiMessage
+	for _, text := range systemTexts(conv.System) {
+		msgs = append(msgs, OpenaiMessage{Role: "system", Content: text})
 	}
-
-	lastMsg := l.history[len(l.history)-1]
-	if lastMsg.Role != "assistant" {
-		logger.Info("Last message is not from assistant", "role", lastMsg.Role)
-		return nil, fmt.Errorf("last message is not from assistant")
-	}
-
-	// Create a new history with tool responses
-	newHistory := make([]OpenaiMessage, len(l.history))
-	copy(newHistory, l.history)
-
-	// Add tool responses to history
-	for toolId, toolResult := range toolResponses {
-		newHistory = append(newHistory, OpenaiMessage{
-			Role:       "tool",
-			ToolCallId: toolId,
-			Content:    toolResult,
-		})
-	}
-
-	// Append additional messages as user messages
-	for _, msg := range additionalMessages {
-		userText := ""
-		switch v := msg.Content.(type) {
-		case string:
-			userText = v
-		case []ContentPart:
-			userText = extractTextFromParts(v)
-		}
-		if userText != "" {
-			newHistory = append(newHistory, OpenaiMessage{
-				Role:    "user",
-				Content: userText,
-			})
+	for _, t := range conv.Turns {
+		switch t.Role {
+		case RoleUser:
+			var content []Block
+			for _, b := range t.Blocks {
+				if b.Type == BlockToolResult {
+					msgs = append(msgs, OpenaiMessage{Role: "tool", ToolCallId: b.ToolCallID, Content: b.Text})
+				} else {
+					content = append(content, b)
+				}
+			}
+			if len(content) > 0 {
+				msgs = append(msgs, OpenaiMessage{Role: "user", Content: openaiUserContent(content)})
+			}
+		case RoleAssistant:
+			msg := OpenaiMessage{Role: "assistant", Content: textOf(t.Blocks)}
+			for _, b := range t.Blocks {
+				if b.Type == BlockToolCall {
+					msg.FunctionCall = append(msg.FunctionCall, OpenAIFunctionCall{
+						Id:       b.ToolCallID,
+						Type:     "function",
+						Function: OpenAIFunction{Name: b.ToolName, Arguments: b.ToolArgs},
+					})
+				}
+			}
+			msgs = append(msgs, msg)
 		}
 	}
-
-	ret, err := l.request(ctx, toolset, newHistory)
-	return ret, err
+	return msgs
 }
 
-func (l *OpenAiChat) request(ctx context.Context, toolset *tools.ToolSet, historyOverride []OpenaiMessage) (*Response, error) {
-	ctx, _, end := instrumentation.GetLogSpan(ctx, "requestLlmMessage")
-	defer end()
-
-	messages := l.history
-	if len(historyOverride) != 0 {
-		messages = historyOverride
-	}
-
-	// Build payload. (Include tools if provided and supported.)
+func (p openaiChatProtocol) newRequest(ctx context.Context, conv *Conversation, toolset *tools.ToolSet) (*http.Request, []byte, error) {
 	maxTokensKey := "max_completion_tokens"
-	if l.config.UseCompatMaxTokens {
+	if p.config.UseCompatMaxTokens {
 		maxTokensKey = "max_tokens"
 	}
 	payload := map[string]interface{}{
-		"model":      l.config.Model,
-		maxTokensKey: l.config.MaxTokens,
-		"messages":   messages,
-		"stream":     true,
-		"stream_options": map[string]interface{}{
-			"include_usage": true,
-		},
+		"model":          p.config.Model,
+		maxTokensKey:     p.config.MaxTokens,
+		"messages":       openaiMessages(conv),
+		"stream":         true,
+		"stream_options": map[string]interface{}{"include_usage": true},
 	}
 	if toolset != nil {
 		payload["tools"] = toolset.AsOpenAi()
 	}
-
-	if value, ok := ResolveReasoningEffort(l.config.ReasoningEffort); ok {
+	if value, ok := ResolveReasoningEffort(p.config.ReasoningEffort); ok {
 		payload["reasoning_effort"] = value
 	}
-
-	if l.config.Thinking != "" {
-		payload["thinking"] = l.config.Thinking
+	if p.config.Thinking != "" {
+		payload["thinking"] = p.config.Thinking
 	}
-
-	// Include extra body parameters if provided (e.g., OpenRouter provider preferences)
-	for key, value := range l.config.ExtraBodyParams {
+	// Extra body parameters (e.g. OpenRouter provider preferences).
+	for key, value := range p.config.ExtraBodyParams {
 		payload[key] = value
 	}
 
-	bodyBytes, err := json.Marshal(payload)
+	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", l.config.BaseURL+"chat/completions", bytes.NewBuffer(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, "POST", p.config.BaseURL+"chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+l.config.APIKey)
+	req.Header.Set("Authorization", "Bearer "+p.config.APIKey)
+	return req, body, nil
+}
 
-	// Log the HTTP request
-	LogHTTPRequest(ctx, req, bodyBytes)
+func (p openaiChatProtocol) readResponse(ctx context.Context, body io.Reader, stream streamSink) (*Turn, *Response, error) {
+	ctx, logger, end := instrumentation.GetLogSpan(ctx, "openai.readResponse")
+	defer end()
 
-	resp, err := l.client.Do(req)
-	if err != nil {
-		return nil, err
+	reader := bufio.NewReader(body)
+	var contentBuilder, thinkingBuilder strings.Builder
+	toolCallsByIndex := make(map[int]*ToolCall)
+	var usageData UsageData
+	// A turn is complete at [DONE]; a finish_reason also proves the model
+	// finished, for servers that close the stream without [DONE].
+	done, finished := false, false
+
+	for !done {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, nil, err
+		}
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data: ")
+		if data == "[DONE]" {
+			done = true
+			break
+		}
+
+		var streamResp OpenAIStreamResponse
+		if err := json.Unmarshal([]byte(data), &streamResp); err != nil {
+			logger.Error(err, "Error unmarshaling stream response", "data", data)
+			return nil, nil, fmt.Errorf("error unmarshaling stream response: %v", err)
+		}
+
+		// PromptTokens = non-cached input only (OpenAI includes cached in prompt_tokens).
+		if streamResp.Usage != nil {
+			usageData.PromptTokens = streamResp.Usage.PromptTokens
+			usageData.CompletionTokens = streamResp.Usage.CompletionTokens
+			usageData.TotalTokens = streamResp.Usage.TotalTokens
+			if streamResp.Usage.PromptDetails != nil {
+				usageData.CachedTokens = streamResp.Usage.PromptDetails.CachedTokens
+				usageData.PromptTokens -= usageData.CachedTokens
+			}
+			if streamResp.Usage.CompletionDetails != nil {
+				usageData.ReasoningTokens = streamResp.Usage.CompletionDetails.ReasoningTokens
+			}
+			if kv := streamResp.Usage.KV(); kv != nil {
+				usageData.KV = kv
+			}
+		}
+		if streamResp.SGLExt != nil && streamResp.SGLExt.CachedTokensDetails != nil {
+			usageData.CachedDetails = streamResp.SGLExt.CachedTokensDetails
+		}
+		if len(streamResp.Choices) == 0 {
+			continue // usage-only chunk
+		}
+
+		choice := streamResp.Choices[0]
+		if choice.FinishReason != "" {
+			finished = true
+		}
+		delta := choice.Delta
+		// OpenAI streams reasoning as "reasoning_content", vLLM as "reasoning".
+		reasoningChunk := delta.ReasoningContent
+		if reasoningChunk == "" {
+			reasoningChunk = delta.Reasoning
+		}
+		if reasoningChunk != "" {
+			stream.Thinking(reasoningChunk)
+			thinkingBuilder.WriteString(reasoningChunk)
+		}
+		if delta.Content != "" {
+			stream.Text(delta.Content)
+			contentBuilder.WriteString(delta.Content)
+		}
+		for _, tc := range delta.ToolCalls {
+			call, exists := toolCallsByIndex[tc.Index]
+			if !exists {
+				toolCallsByIndex[tc.Index] = &ToolCall{CallId: tc.Id, Name: tc.Function.Name, Args: tc.Function.Arguments}
+				continue
+			}
+			if tc.Function.Name != "" {
+				call.Name = tc.Function.Name
+			}
+			call.Args += tc.Function.Arguments
+		}
+	}
+	if !done && !finished {
+		return nil, nil, ErrIncompleteStream
 	}
 
-	// Wrap response body with logging wrapper for streaming responses
-	resp.Body = NewLoggingResponseBody(ctx, resp.Body, resp.StatusCode, resp.Header)
-	defer resp.Body.Close()
+	logger.SetValues("llm.prompt_tokens", usageData.PromptTokens, "llm.completion_tokens", usageData.CompletionTokens, "llm.cached_tokens", usageData.CachedTokens, "llm.reasoning_tokens", usageData.ReasoningTokens)
 
-	// Wrap body with TeeReader before any read so ALL bytes (error or success) are captured.
-	var rawResponseBuf bytes.Buffer
-	resp.Body = io.NopCloser(io.TeeReader(resp.Body, &rawResponseBuf))
-
-	if resp.StatusCode != http.StatusOK {
-		responseBytes, _ := io.ReadAll(resp.Body)
-		return nil, &APIError{StatusCode: resp.StatusCode, Body: string(responseBytes), Provider: "OpenAI", RawResponseBytes: rawResponseBuf.Bytes()}
+	// Tool calls in the order the model issued them.
+	indexes := make([]int, 0, len(toolCallsByIndex))
+	for i := range toolCallsByIndex {
+		indexes = append(indexes, i)
+	}
+	sort.Ints(indexes)
+	var toolCalls []ToolCall
+	for _, i := range indexes {
+		toolCalls = append(toolCalls, *toolCallsByIndex[i])
 	}
 
-	response, err := l.processStreamingResponse(ctx, resp, messages)
-	if err != nil {
-		return nil, err
+	content := contentBuilder.String()
+	turn := &Turn{Role: RoleAssistant}
+	if thinking := thinkingBuilder.String(); thinking != "" {
+		turn.Blocks = append(turn.Blocks, Block{Type: BlockThinking, Text: thinking, Protocol: ClientTypeOpenAI})
 	}
-	response.RawRequestJSON = bodyBytes
+	if content != "" {
+		turn.Blocks = append(turn.Blocks, Block{Type: BlockText, Text: content})
+	}
+	for _, tc := range toolCalls {
+		turn.Blocks = append(turn.Blocks, Block{Type: BlockToolCall, ToolCallID: tc.CallId, ToolName: tc.Name, ToolArgs: tc.Args})
+	}
 
-	// Build a synthetic JSON response from parsed content.
-	// The raw SSE stream is not valid JSON, so we synthesize a response
-	// matching OpenAI's non-streaming format for reliable state recovery.
-	syntheticMsg := map[string]interface{}{
-		"role":    "assistant",
-		"content": response.Content,
-	}
-	if len(response.ToolCalls) > 0 {
-		tcList := make([]map[string]interface{}, len(response.ToolCalls))
-		for i, tc := range response.ToolCalls {
+	// The raw SSE stream is not valid JSON; a response in the non-streaming
+	// format is synthesized for logging and legacy state recovery.
+	syntheticMsg := map[string]interface{}{"role": "assistant", "content": content}
+	if len(toolCalls) > 0 {
+		tcList := make([]map[string]interface{}, len(toolCalls))
+		for i, tc := range toolCalls {
 			tcList[i] = map[string]interface{}{
-				"id":   tc.CallId,
-				"type": "function",
-				"function": map[string]interface{}{
-					"name":      tc.Name,
-					"arguments": tc.Args,
-				},
+				"id":       tc.CallId,
+				"type":     "function",
+				"function": map[string]interface{}{"name": tc.Name, "arguments": tc.Args},
 			}
 		}
 		syntheticMsg["tool_calls"] = tcList
 	}
 	syntheticResponse, _ := json.Marshal(map[string]interface{}{
-		"choices": []interface{}{
-			map[string]interface{}{"message": syntheticMsg},
-		},
+		"choices": []interface{}{map[string]interface{}{"message": syntheticMsg}},
 	})
-	response.RawResponseJSON = syntheticResponse
-	response.RawResponseBytes = rawResponseBuf.Bytes()
-	return response, nil
+
+	return turn, &Response{
+		Content:         content,
+		Thinking:        thinkingBuilder.String(),
+		ToolCalls:       toolCalls,
+		Usage:           usageData,
+		RawResponseJSON: syntheticResponse,
+	}, nil
 }
 
 type OpenAIStreamChoice struct {
@@ -396,232 +404,6 @@ type OpenAICompletionTokenDetails struct {
 	RejectedPredictionTokens int `json:"rejected_prediction_tokens"`
 }
 
-func (l *OpenAiChat) processStreamingResponse(ctx context.Context, resp *http.Response, messages []OpenaiMessage) (*Response, error) {
-	ctx, logger, end := instrumentation.GetLogSpan(ctx, "processStreamingResponse")
-	defer end()
-
-	reader := bufio.NewReader(resp.Body)
-	contentBuilder := strings.Builder{}  // content only (no reasoning)
-	thinkingBuilder := strings.Builder{} // reasoning only
-	var toolCalls []ToolCall
-	var toolCallsMap = make(map[int]*ToolCall)
-	var usageData UsageData
-
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, err
-		}
-
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-
-		data := strings.TrimPrefix(line, "data: ")
-		if data == "[DONE]" {
-			break
-		}
-
-		var streamResp OpenAIStreamResponse
-		if err := json.Unmarshal([]byte(data), &streamResp); err != nil {
-			logger.Error(err, "Error unmarshaling stream response", "data", data)
-			return nil, fmt.Errorf("error unmarshaling stream response: %v", err)
-		}
-
-		// Process usage data if present
-		// PromptTokens = non-cached input only (OpenAI includes cached in prompt_tokens, so subtract)
-		if streamResp.Usage != nil {
-			usageData.PromptTokens = streamResp.Usage.PromptTokens
-			usageData.CompletionTokens = streamResp.Usage.CompletionTokens
-			usageData.TotalTokens = streamResp.Usage.TotalTokens
-
-			if streamResp.Usage.PromptDetails != nil {
-				usageData.CachedTokens = streamResp.Usage.PromptDetails.CachedTokens
-				usageData.PromptTokens -= usageData.CachedTokens
-			}
-
-			if streamResp.Usage.CompletionDetails != nil {
-				usageData.ReasoningTokens = streamResp.Usage.CompletionDetails.ReasoningTokens
-			}
-			if kv := streamResp.Usage.KV(); kv != nil {
-				usageData.KV = kv
-			}
-		}
-
-		if streamResp.SGLExt != nil && streamResp.SGLExt.CachedTokensDetails != nil {
-			usageData.CachedDetails = streamResp.SGLExt.CachedTokensDetails
-		}
-
-		// If there are no choices, this might be a usage-only chunk, so continue processing
-		if len(streamResp.Choices) == 0 {
-			continue
-		}
-
-		choice := streamResp.Choices[0]
-		delta := choice.Delta
-
-		// Process reasoning content — OpenAI uses "reasoning_content", vLLM uses "reasoning"
-		reasoningChunk := delta.ReasoningContent
-		if reasoningChunk == "" {
-			reasoningChunk = delta.Reasoning
-		}
-		if reasoningChunk != "" {
-			if l.thinkingCallback != nil {
-				l.thinkingCallback(reasoningChunk)
-			}
-			thinkingBuilder.WriteString(reasoningChunk)
-		}
-
-		// Process content
-		if delta.Content != "" {
-			if l.responseCallback != nil {
-				l.responseCallback(delta.Content)
-			}
-			contentBuilder.WriteString(delta.Content)
-		}
-
-		// Process tool calls
-		if len(delta.ToolCalls) > 0 {
-			for _, tc := range delta.ToolCalls {
-				toolCall, exists := toolCallsMap[tc.Index]
-				if !exists {
-					// New tool call
-					toolCall = &ToolCall{
-						CallId: tc.Id,
-						Name:   tc.Function.Name,
-						Args:   tc.Function.Arguments,
-					}
-					toolCallsMap[tc.Index] = toolCall
-				} else {
-					// Continuation of current tool call
-					if tc.Function.Name != "" {
-						toolCall.Name = tc.Function.Name
-					}
-					if tc.Function.Arguments != "" {
-						toolCall.Args += tc.Function.Arguments
-					}
-				}
-			}
-		}
-
-		// Don't break on finish_reason anymore, continue until [DONE] or usage data found
-		// This allows us to receive the final usage chunk
-	}
-
-	logger.SetValues("llm.prompt_tokens", usageData.PromptTokens, "llm.completion_tokens", usageData.CompletionTokens, "llm.cached_tokens", usageData.CachedTokens, "llm.reasoning_tokens", usageData.ReasoningTokens)
-
-	// Convert map to slice
-	for _, toolCall := range toolCallsMap {
-		toolCalls = append(toolCalls, *toolCall)
-	}
-
-	// Create the final message to add to history
-	content := contentBuilder.String()
-	receivedMsg := OpenaiMessage{
-		Role:    "assistant",
-		Content: content,
-	}
-
-	// If we have tool calls but no content, set content to empty string
-	// This matches the behavior in the example where content is null when tool_calls are present
-	if len(toolCalls) > 0 && content == "" {
-		receivedMsg.Content = ""
-	}
-
-	// Add tool calls to the assistant message
-	if len(toolCalls) > 0 {
-		functionCalls := make([]OpenAIFunctionCall, 0, len(toolCalls))
-		for _, tc := range toolCalls {
-			functionCalls = append(functionCalls, OpenAIFunctionCall{
-				Id:   tc.CallId,
-				Type: "function",
-				Function: OpenAIFunction{
-					Name:      tc.Name,
-					Arguments: tc.Args,
-				},
-			})
-		}
-		receivedMsg.FunctionCall = functionCalls
-	}
-
-	// Add to history
-	messages = append(messages, receivedMsg)
-	l.history = messages
-
-	// Drain any remaining data from the bufio.Reader AND the underlying response body
-	// This is critical for HTTP connection pooling to work properly
-	// The bufio.Reader may have buffered data, so we need to drain it first
-	io.Copy(io.Discard, reader)
-	// Then drain the underlying response body in case there's data that wasn't buffered
-	io.Copy(io.Discard, resp.Body)
-
-	// Create response
-	response := &Response{
-		Content:   content,
-		Thinking:  thinkingBuilder.String(),
-		ToolCalls: toolCalls,
-		Usage:     usageData,
-	}
-
-	return response, nil
-}
-
-func (l *OpenAiChat) SetSystemBlocks(blocks []SystemBlock) {
-	if len(blocks) == 0 {
-		return
-	}
-	const preamble = "Strictly follow instructions set as system prompt\n\n"
-	// Remove any existing system messages from the front of history
-	start := 0
-	for start < len(l.history) {
-		if l.history[start].Role == "system" {
-			start++
-		} else {
-			break
-		}
-	}
-	l.history = l.history[start:]
-	// Build new system messages: cacheable blocks first (better prefix caching), then non-cacheable
-	var cacheable []OpenaiMessage
-	var nonCacheable []OpenaiMessage
-	prepended := false
-	for _, b := range blocks {
-		text := b.Content
-		if !prepended {
-			text = preamble + text
-			prepended = true
-		}
-		msg := OpenaiMessage{Role: "system", Content: text}
-		if b.Cache {
-			cacheable = append(cacheable, msg)
-		} else {
-			nonCacheable = append(nonCacheable, msg)
-		}
-	}
-	sysMsgs := append(cacheable, nonCacheable...)
-	l.history = append(sysMsgs, l.history...)
-}
-
-func (l *OpenAiChat) ClearHistory() {
-	l.history = nil
-}
-
-func (l *OpenAiChat) SetPendingToolResults(toolResponses map[string]string) {
-	l.pendingToolResults = toolResponses
-}
-
-func (l *OpenAiChat) GetDanglingToolUseIDs() []string {
-	return nil // OpenAI handles tool_use differently
-}
-
 // encodeBase64 encodes byte data to base64 string
 func encodeBase64(data []byte) string {
 	return base64.StdEncoding.EncodeToString(data)
@@ -670,7 +452,7 @@ func (l *OpenAiChat) Transcribe(ctx context.Context, audioData []byte, format st
 	LogHTTPRequest(ctx, req, []byte("[binary audio data]"))
 
 	// Send the request
-	resp, err := l.client.Do(req)
+	resp, err := l.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
 	}
