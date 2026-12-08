@@ -15,6 +15,11 @@ however much the reasoning behind it changed — those ship as patches. Reaching
 for `feat:` because a change felt significant inflates the minor version and
 tells a reader to look for something new that is not there.
 
+**A structural change made to fix a bug is a `fix:`**, however large: a
+redesign, a new internal type or interface, a new persisted field, as long as
+it exists to fix the bug and adds no significant new functionality for users.
+Use `feat:` only when users get a capability they could not use before.
+
 Releases are cut automatically: on every push to `main`,
 `.github/workflows/release.yml` derives the next semver from the commit
 types since the last tag, publishes the image and Helm chart under that
