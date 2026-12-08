@@ -13,13 +13,23 @@ import (
 // RecoverProviderHistory restores a chat's conversation from saved provider
 // recovery state. Returns nil when there is nothing to recover.
 //
-// The state holds the last raw request and response of one protocol; they
-// are decoded into a Conversation, which needs a client of that same protocol
-// to be meaningful.
+// State carrying a Conversation restores it directly, into a client of any
+// protocol. Older state holds only the last raw request and response of one
+// protocol; they are decoded into a Conversation, which needs a client of that
+// same protocol to be meaningful.
 func RecoverProviderHistory(ctx context.Context, chat Chat, state *ProviderRecoveryState) error {
 	ctx, logger, end := instrumentation.GetLogSpan(ctx, "RecoverProviderHistory")
 	defer end()
 
+	if state != nil && state.Conversation != nil {
+		holder, ok := chat.(ConversationHolder)
+		if !ok {
+			return fmt.Errorf("chat %T cannot restore a conversation", chat)
+		}
+		holder.RestoreConversation(*state.Conversation)
+		logger.Info("Recovered conversation", "turns", len(state.Conversation.Turns))
+		return nil
+	}
 	if state == nil || (len(state.LastRequest) == 0 && len(state.LastResponse) == 0) {
 		logger.Info("No provider state to recover")
 		return nil

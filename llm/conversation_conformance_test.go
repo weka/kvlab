@@ -543,3 +543,55 @@ func TestConformance_TruncatedStreamIsNotCommitted(t *testing.T) {
 		})
 	}
 }
+
+// Recovery state carrying the conversation restores into a client of any
+// protocol: a session can resume on a different provider, and OpenAI Responses
+// sessions, whose raw state cannot be rebuilt, resume too.
+func TestConformance_ConversationStateRecoversAcrossProtocols(t *testing.T) {
+	harnesses := conformanceHarnesses()
+	for _, from := range harnesses {
+		for _, to := range harnesses {
+			t.Run(from.name+"->"+to.name, func(t *testing.T) {
+				newFrom, _, stopFrom := from.start(t, []mockStep{{calls: []string{"beta", "alpha"}}, {text: "answer"}})
+				defer stopFrom()
+				newTo, last, stopTo := to.start(t, []mockStep{{text: "resumed"}})
+				defer stopTo()
+				ctx := context.Background()
+
+				original := newFrom()
+				resp := runToolLoop(t, original)
+				state := NewProviderRecoveryState(from.name, string(clientTypeOf(original)), "m", resp.RawRequestJSON, resp.RawResponseJSON).WithConversation(original)
+				stored, err := state.ToJSON()
+				if err != nil {
+					t.Fatal(err)
+				}
+				loaded, err := FromJSON(stored)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				resumed := newTo()
+				if err := RecoverProviderHistory(ctx, resumed, loaded); err != nil {
+					t.Fatalf("recover: %v", err)
+				}
+				if _, err := resumed.Request(ctx, TextParts("next"), twoToolSet()); err != nil {
+					t.Fatalf("resumed request: %v", err)
+				}
+				// The resumed request carries the whole history: both tool
+				// results and both user turns (a protocol that chains on its
+				// own server-side state sends only the new turn).
+				body := last()
+				wantResults, wantUsers := 2, 2
+				if to.name == "openai-responses" && from.name == "openai-responses" {
+					wantResults, wantUsers = 0, 1
+				}
+				if got := len(to.toolResults(t, body)); got != wantResults {
+					t.Errorf("tool results in resumed request = %d, want %d:\n%s", got, wantResults, body)
+				}
+				if got := to.userTurns(t, body); got != wantUsers {
+					t.Errorf("user turns in resumed request = %d, want %d:\n%s", got, wantUsers, body)
+				}
+			})
+		}
+	}
+}

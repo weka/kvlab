@@ -7,10 +7,12 @@ import (
 )
 
 // StateVersion is the current schema version for provider state serialization.
-const StateVersion = 2
+const StateVersion = 3
 
-// ProviderRecoveryState stores the last API request/response needed to
-// reconstruct provider-native conversation history after a restart.
+// ProviderRecoveryState stores what is needed to resume a conversation after a
+// restart. Conversation, when set, is the state itself and restores into a
+// client of any protocol. LastRequest/LastResponse are the last raw exchange;
+// state saved before Conversation existed is recovered from them alone.
 type ProviderRecoveryState struct {
 	Version      int             `json:"version"`
 	Provider     string          `json:"provider"`
@@ -18,6 +20,7 @@ type ProviderRecoveryState struct {
 	ModelID      string          `json:"model_id"`
 	LastRequest  json.RawMessage `json:"last_request"`
 	LastResponse json.RawMessage `json:"last_response"`
+	Conversation *Conversation   `json:"conversation,omitempty"`
 }
 
 // NewProviderRecoveryState creates a new ProviderRecoveryState.
@@ -30,6 +33,16 @@ func NewProviderRecoveryState(provider, clientType, modelID string, lastReq, las
 		LastRequest:  lastReq,
 		LastResponse: lastResp,
 	}
+}
+
+// WithConversation records the chat's committed conversation in the state,
+// when the chat holds one, and returns the state.
+func (s *ProviderRecoveryState) WithConversation(chat Chat) *ProviderRecoveryState {
+	if holder, ok := chat.(ConversationHolder); ok {
+		conv := holder.Conversation()
+		s.Conversation = &conv
+	}
+	return s
 }
 
 // ToJSON serializes the recovery state to JSON.
