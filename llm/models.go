@@ -65,20 +65,35 @@ const (
 	ClientTypeGeminiNative    ClientType = "gemini_native" // Added native Gemini client type
 )
 
+// ReasoningControl is how a model takes its reasoning effort.
+type ReasoningControl string
+
+const (
+	// ReasoningControlBudget sets a thinking token budget: Anthropic
+	// thinking.budget_tokens, Gemini thinkingBudget. Models before Claude 4.6
+	// and Gemini 3, and the default for any model that does not say otherwise.
+	ReasoningControlBudget ReasoningControl = ""
+	// ReasoningControlLevel names a level: Anthropic adaptive thinking with
+	// output_config.effort (Claude 4.6 and later, which reject budget_tokens
+	// from 4.7 on), Gemini thinkingLevel (Gemini 3 and later).
+	ReasoningControlLevel ReasoningControl = "level"
+)
+
 // ModelInfo holds the configuration details for a specific model alias.
 type ModelInfo struct {
-	Provider                      string          // e.g., ProviderOpenAI, ProviderAnthropic
-	ClientType                    ClientType      // Which client implementation to use (e.g., ClientTypeOpenAI)
-	ModelIdentifier               string          // The actual model string for the API (e.g., "o4-mini", "claude-3-7-sonnet-latest")
-	MaxTokens                     int             // Maximum *output* tokens the model can generate in a single response.
-	DefaultMaxTokens              int             // Default *output* tokens if not overridden by ChatParams (used for budgeting like Anthropic effort). 0 means use MaxTokens.
-	BaseURL                       string          // Optional Base URL override (e.g., for Groq, Gemini via OpenAI endpoint)
-	ReasoningEffort               ReasoningEffort // Default reasoning effort for this model alias
-	ForceToolCall                 bool            // Force tool_choice: "required" in Responses API (for models that otherwise ask clarifying questions)
-	Description                   string          // User-facing description
-	CachedCostPerMillion          float64         // Cost per million cached tokens (USD)
-	InputCostPerMillion           float64         // Cost per million input tokens (USD)
-	OutputCostPerMillion          float64         // Cost per million output tokens (USD)
-	CacheTokens5MinCostPerMillion float64         // Cost per million cache tokens with 5-minute TTL (USD) - Anthropic specific
-	ContextWindow                 int             // Maximum input context window in tokens (e.g., 200000 for Claude)
+	Provider                      string           // e.g., ProviderOpenAI, ProviderAnthropic
+	ClientType                    ClientType       // Which client implementation to use (e.g., ClientTypeOpenAI)
+	ModelIdentifier               string           // The actual model string for the API (e.g., "o4-mini", "claude-3-7-sonnet-latest")
+	MaxTokens                     int              // Maximum *output* tokens the model can generate in a single response.
+	DefaultMaxTokens              int              // Default *output* tokens if not overridden by ChatParams (used for budgeting like Anthropic effort). 0 means use MaxTokens.
+	BaseURL                       string           // Optional Base URL override (e.g., for Groq, Gemini via OpenAI endpoint)
+	ReasoningEffort               ReasoningEffort  // Default reasoning effort for this model alias
+	ReasoningControl              ReasoningControl // How the model takes ReasoningEffort (budget or level)
+	ForceToolCall                 bool             // Force tool_choice: "required" in Responses API (for models that otherwise ask clarifying questions)
+	Description                   string           // User-facing description
+	CachedCostPerMillion          float64          // Cost per million cached tokens (USD)
+	InputCostPerMillion           float64          // Cost per million input tokens (USD)
+	OutputCostPerMillion          float64          // Cost per million output tokens (USD)
+	CacheTokens5MinCostPerMillion float64          // Cost per million cache tokens with 5-minute TTL (USD) - Anthropic specific
+	ContextWindow                 int              // Maximum input context window in tokens (e.g., 200000 for Claude)
 }

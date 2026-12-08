@@ -623,7 +623,8 @@ func TestConformance_ServerOutputIsReplayedVerbatim(t *testing.T) {
 			name:   "gemini",
 			proto:  geminiProtocol{config: LLMConfig{Model: "m"}},
 			stream: `[{"candidates":[{"content":{"role":"model","parts":[{"text":"he"}]}}]},{"candidates":[{"content":{"role":"model","parts":[{"text":"llo","thoughtSignature":"s1"},{"thoughtSignature":"s2","functionCall":{"args":{"z":1,"a":2},"name":"f"}}]}}]}]`,
-			want:   []string{`{"text":"hello","thoughtSignature":"s1"}`, `{"thoughtSignature":"s2","functionCall":{"args":{"z":1,"a":2},"name":"f"}}`},
+			// A fragment carrying a signature is never merged with another part.
+			want: []string{`{"text":"he"},{"text":"llo","thoughtSignature":"s1"},{"thoughtSignature":"s2","functionCall":{"args":{"z":1,"a":2},"name":"f"}}`},
 		},
 		{
 			name:  "openai-responses",

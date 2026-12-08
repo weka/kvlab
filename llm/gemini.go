@@ -163,6 +163,31 @@ func geminiParts(conv *Conversation, i int) ([]json.RawMessage, error) {
 	return parts, nil
 }
 
+// geminiThinkingConfig renders the configured reasoning effort.
+//
+// Budget control (Gemini 2.5) sets thinkingBudget; 0 disables thinking where
+// the model allows it. Level control (Gemini 3 and later) sets thinkingLevel;
+// "none" maps to low, the lowest level every such model accepts (Gemini 4
+// cannot disable thinking and rejects "minimal").
+func geminiThinkingConfig(config LLMConfig) map[string]interface{} {
+	effort := config.ReasoningEffort
+	if config.ReasoningControl == ReasoningControlLevel {
+		switch effort {
+		case "", ReasoningEffortOmit:
+			return nil
+		case ReasoningEffortNone:
+			return map[string]interface{}{"thinkingLevel": "low"}
+		default:
+			return map[string]interface{}{"thinkingLevel": string(effort)}
+		}
+	}
+	budget, ok := map[ReasoningEffort]int{ReasoningEffortNone: 0, ReasoningEffortLow: 1024, ReasoningEffortMedium: 8192, ReasoningEffortHigh: 24576}[effort]
+	if !ok {
+		return nil
+	}
+	return map[string]interface{}{"thinkingBudget": budget}
+}
+
 func (p geminiProtocol) newRequest(ctx context.Context, conv *Conversation, toolset *tools.ToolSet) (*http.Request, []byte, error) {
 	contents := make([]geminiContent, 0, len(conv.Turns))
 	for i, t := range conv.Turns {
@@ -181,17 +206,8 @@ func (p geminiProtocol) newRequest(ctx context.Context, conv *Conversation, tool
 	}
 
 	generationConfig := map[string]interface{}{"maxOutputTokens": p.config.MaxTokens}
-	// Gemini 2.5/3 Pro cannot disable thinking (a zero budget is ignored there);
-	// 2.5 Flash can.
-	switch p.config.ReasoningEffort {
-	case ReasoningEffortNone:
-		generationConfig["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 0}
-	case ReasoningEffortLow:
-		generationConfig["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 1024}
-	case ReasoningEffortMedium:
-		generationConfig["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 8192}
-	case ReasoningEffortHigh:
-		generationConfig["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 24576}
+	if thinking := geminiThinkingConfig(p.config); thinking != nil {
+		generationConfig["thinkingConfig"] = thinking
 	}
 
 	payload := map[string]interface{}{
@@ -336,17 +352,17 @@ func (p geminiProtocol) readResponse(ctx context.Context, body io.Reader, stream
 			case part.Text != "":
 				responseContent.WriteString(part.Text)
 				stream.Text(part.Text)
-				last := (*modelPart)(nil)
-				if n := len(modelParts); n > 0 && modelParts[n-1].text != nil {
+				// Join unsigned fragments of one text part; a fragment carrying a
+				// thought signature stays a part of its own, and nothing joins a
+				// signed part (Gemini rejects merging signed and unsigned parts).
+				var last *modelPart
+				if n := len(modelParts); n > 0 && modelParts[n-1].text != nil && modelParts[n-1].sig == "" && part.ThoughtSignature == "" {
 					last = modelParts[n-1]
 				} else {
-					last = &modelPart{raw: append(json.RawMessage(nil), raw...), text: &strings.Builder{}}
+					last = &modelPart{raw: append(json.RawMessage(nil), raw...), text: &strings.Builder{}, sig: part.ThoughtSignature}
 					modelParts = append(modelParts, last)
 				}
 				last.text.WriteString(part.Text)
-				if part.ThoughtSignature != "" {
-					last.sig = part.ThoughtSignature
-				}
 			default:
 				// Parts with no neutral form are kept as sent.
 				modelParts = append(modelParts, &modelPart{raw: append(json.RawMessage(nil), raw...)})

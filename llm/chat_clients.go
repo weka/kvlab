@@ -12,6 +12,7 @@ type LLMConfig struct {
 	Model                  string
 	MaxTokens              int
 	ReasoningEffort        ReasoningEffort
+	ReasoningControl       ReasoningControl // how ReasoningEffort is expressed on the wire (budget or level)
 	Thinking               string
 	ForceToolCall          bool // Force tool_choice: "required" in API requests
 	BaseURL                string
@@ -166,8 +167,9 @@ func GetChatGetter(model string, params *ChatParams) *ChatGetter {
 		Model:                  modelInfo.ModelIdentifier,
 		MaxTokens:              effectiveMaxTokens,        // Use the calculated effective value
 		ReasoningEffort:        modelInfo.ReasoningEffort, // Use the default from the registry for this alias
-		ForceToolCall:          modelInfo.ForceToolCall,   // Force tool_choice: "required" for models that need it
-		BaseURL:                modelInfo.BaseURL,         // Will be empty string if not specified, handled by client
+		ReasoningControl:       modelInfo.ReasoningControl,
+		ForceToolCall:          modelInfo.ForceToolCall, // Force tool_choice: "required" for models that need it
+		BaseURL:                modelInfo.BaseURL,       // Will be empty string if not specified, handled by client
 		APIKey:                 apiKey,
 		StreamResponseCallback: responseCallback,
 		StreamThinkingCallback: thinkingCallback,

@@ -133,16 +133,35 @@ func anthropicContent(blocks []Block) []interface{} {
 	return out
 }
 
-func (p anthropicProtocol) newRequest(ctx context.Context, conv *Conversation, toolset *tools.ToolSet) (*http.Request, []byte, error) {
-	budgetTokens := 0
-	switch p.config.ReasoningEffort {
-	case ReasoningEffortLow:
-		budgetTokens = 3000
-	case ReasoningEffortMedium:
-		budgetTokens = 8000
-	case ReasoningEffortHigh:
-		budgetTokens = 30000
+// anthropicReasoning renders the configured reasoning effort as request fields.
+//
+// Budget control (models before Claude 4.6) enables manual thinking with a
+// token budget. Level control (Claude 4.6 and later) uses adaptive thinking
+// and output_config.effort; "none" sends effort low without enabling
+// thinking, since later models think regardless and some reject disabling it.
+func anthropicReasoning(config LLMConfig) map[string]interface{} {
+	effort := config.ReasoningEffort
+	if config.ReasoningControl == ReasoningControlLevel {
+		switch effort {
+		case "", ReasoningEffortOmit:
+			return nil
+		case ReasoningEffortNone:
+			return map[string]interface{}{"output_config": map[string]interface{}{"effort": "low"}}
+		default:
+			return map[string]interface{}{
+				"thinking":      map[string]interface{}{"type": "adaptive"},
+				"output_config": map[string]interface{}{"effort": string(effort)},
+			}
+		}
 	}
+	budget := map[ReasoningEffort]int{ReasoningEffortLow: 3000, ReasoningEffortMedium: 8000, ReasoningEffortHigh: 30000}[effort]
+	if budget == 0 {
+		return nil
+	}
+	return map[string]interface{}{"thinking": map[string]interface{}{"type": "enabled", "budget_tokens": budget}}
+}
+
+func (p anthropicProtocol) newRequest(ctx context.Context, conv *Conversation, toolset *tools.ToolSet) (*http.Request, []byte, error) {
 
 	// No per-message cache_control: top-level automatic caching places the breakpoint.
 	messages := make([]map[string]interface{}, 0, len(conv.Turns))
@@ -164,8 +183,8 @@ func (p anthropicProtocol) newRequest(ctx context.Context, conv *Conversation, t
 	if len(conv.System) > 0 {
 		payload["system"] = anthropicSystem(conv.System)
 	}
-	if budgetTokens > 0 {
-		payload["thinking"] = map[string]interface{}{"type": "enabled", "budget_tokens": budgetTokens}
+	for key, value := range anthropicReasoning(p.config) {
+		payload[key] = value
 	}
 	var requestTools []interface{}
 	if toolset != nil {

@@ -162,6 +162,9 @@ func (p openaiResponsesProtocol) newRequest(ctx context.Context, conv *Conversat
 	if p.config.MaxTokens > 0 {
 		payload["max_output_tokens"] = p.config.MaxTokens
 	}
+	if effort := p.config.ReasoningEffort; effort != "" && effort != ReasoningEffortOmit {
+		payload["reasoning"] = map[string]interface{}{"effort": string(effort)}
+	}
 
 	var requestTools []map[string]interface{}
 	if toolset != nil {
