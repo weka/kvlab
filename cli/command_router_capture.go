@@ -205,6 +205,7 @@ func buildRedactedRequestStruct(bodyBytes []byte) redactedRequest {
 	if v, ok := raw["messages"]; ok {
 		result.Messages = parseMessages(v)
 	}
+	addOpenAIRequest(raw, &result)
 
 	return result
 }
@@ -287,7 +288,8 @@ func parseOneMessage(raw json.RawMessage) *redactedMessage {
 		seedTexts  []string
 		hasNonText bool
 	)
-	if content, ok := m["content"]; ok {
+	// An OpenAI assistant turn that only calls tools has a null content.
+	if content, ok := m["content"]; ok && string(content) != "null" {
 		var s string
 		if err := json.Unmarshal(content, &s); err == nil {
 			// Plain-string content: treat as one text block.
@@ -323,6 +325,33 @@ func parseOneMessage(raw json.RawMessage) *redactedMessage {
 				}
 			}
 		}
+	}
+
+	for _, k := range []string{"reasoning_content", "reasoning"} {
+		var s string
+		if v, ok := m[k]; ok && json.Unmarshal(v, &s) == nil && s != "" {
+			rm.BlockTypes = append(rm.BlockTypes, "thinking")
+			blockHashes = append(blockHashes, sha256Short([]byte(s)))
+			break
+		}
+	}
+	var calls []json.RawMessage
+	if v, ok := m["tool_calls"]; ok && json.Unmarshal(v, &calls) == nil {
+		for _, call := range calls {
+			var c struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(call, &c)
+			rm.BlockTypes = append(rm.BlockTypes, "tool_use")
+			blockHashes = append(blockHashes, sha256Short(canonicalJSON(call)))
+			rm.ToolUseIDs = append(rm.ToolUseIDs, nonEmpty(c.ID)...)
+		}
+	}
+	if v, ok := m["tool_call_id"]; ok {
+		var id string
+		_ = json.Unmarshal(v, &id)
+		rm.BlockTypes = []string{"tool_result"}
+		rm.ToolResultIDs = append(rm.ToolResultIDs, nonEmpty(id)...)
 	}
 
 	// SeedHash: hash the concatenated text content of a user-role message
@@ -371,6 +400,8 @@ func parseContentBlock(raw json.RawMessage) (string, string, string, string, str
 
 	var toolUseID, toolResultID string
 	switch blockType {
+	case "input_text", "output_text": // the responses API's names for text
+		blockType = "text"
 	case "tool_use":
 		if id, ok := b["id"]; ok {
 			_ = json.Unmarshal(id, &toolUseID)
@@ -415,6 +446,10 @@ func BuildRedactedResponse(bodyBytes []byte) json.RawMessage {
 func buildRedactedResponseStruct(bodyBytes []byte) redactedResponse {
 	result := redactedResponse{Schema: "resp-v1", OriginalBytes: len(bodyBytes)}
 	if len(bodyBytes) == 0 {
+		return result
+	}
+
+	if parseOpenAIResponse(bodyBytes, &result) {
 		return result
 	}
 

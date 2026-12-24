@@ -774,7 +774,11 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 					"Drop the suffix.", "endpoint", ep)
 			}
 			passive := rt.Passive
-			if !passive {
+			// A pool bound to its only model is one the router manages, whatever
+			// the endpoint answers right now. Classifying it by a startup probe
+			// would turn an upstream that is merely down into a transparent proxy
+			// for the life of the process, and names would never be rewritten.
+			if !passive && !(autoMode == autoModelOnly && rt.RewriteModel == "") {
 				isEngine := probeIsEngine(ctx, ep, log)
 				passive = !isEngine
 				if !isEngine {
@@ -871,7 +875,15 @@ func Handler(ctx context.Context, opts Options) (http.Handler, error) {
 		// editing a request it has undertaken to pass through. The probe would
 		// also be futile — a hosted listing needs a credential this has none of.
 		discoverModels := rt.DiscoverModels && !transparent
-		if rt.RewriteModel == "" && autoMode != autoModelOff && !transparent {
+		if rt.RewriteModel == "" && autoMode == autoModelOnly {
+			rule.AutoModel = &atomic.Pointer[string]{}
+			rule.Refusal = &atomic.Pointer[string]{}
+			only := &onlyModel{pool: p.Name, model: rule.AutoModel, refusal: rule.Refusal, log: log}
+			// Stored directly: not knowing yet is every startup, not an error.
+			pending := "the upstream has not said which model it serves yet"
+			rule.Refusal.Store(&pending)
+			go only.follow(ctx, p.Registry, cred, opts.healthConfig().Interval)
+		} else if rt.RewriteModel == "" && autoMode != autoModelOff && !transparent {
 			rule.AutoModel = &atomic.Pointer[string]{}
 			go resolveAutoModel(ctx, autoMode, p.Name, p.Registry, cred, rule.AutoModel, log)
 		}

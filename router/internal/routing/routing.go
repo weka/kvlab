@@ -45,6 +45,9 @@ type Rule struct {
 	// construction, so a discovery that completed one second after startup
 	// updated a field nothing ever read again.
 	AutoModel *atomic.Pointer[string]
+	// Refusal is the live reason this route cannot take requests; nil, or a
+	// pointer to nothing, means it can. See gateway.Target.Refusal.
+	Refusal *atomic.Pointer[string]
 	// StripAuth drops inbound credentials, for an upstream that is
 	// unauthenticated and would otherwise receive someone else's key.
 	StripAuth bool
@@ -152,11 +155,18 @@ func (r Rule) target() gateway.Target {
 			rewrite = *m
 		}
 	}
+	refusal := ""
+	if r.Refusal != nil {
+		if why := r.Refusal.Load(); why != nil {
+			refusal = *why
+		}
+	}
 	return gateway.Target{
 		Name:                    r.Pool.Name,
 		Registry:                r.Pool.Registry,
 		Selector:                r.Pool.Flow,
 		RewriteModel:            rewrite,
+		Refusal:                 refusal,
 		StripAuth:               r.StripAuth,
 		Credential:              r.Credential,
 		ForwardClientCredential: r.ForwardClientCredential,

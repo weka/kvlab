@@ -18,7 +18,6 @@ type capturedHook struct {
 	recs []serve.Captured
 }
 
-func (h *capturedHook) WantsResponseBody() bool { return false }
 func (h *capturedHook) Record(c serve.Captured) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

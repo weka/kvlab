@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"github.com/weka/kvlab/router/serve"
 )
 
@@ -45,10 +47,12 @@ type RouterServeCommand struct {
 	Routes        []string      `short:"r" long:"route" description:"Routing rule: '<pattern> => <upstream>[ as <model>]'. Pattern is comma-separated substrings or '*'. Repeat for multiple rules; first match wins."`
 	Default       string        `short:"d" long:"default" description:"Catch-all rule: '<upstream>[ as <model>]'. Used when no --route matches."`
 	StripAuth     []string      `long:"strip-auth-when" description:"Strip Authorization/x-api-key headers when route pattern matches (comma-separated patterns, repeatable). Useful for unauth'd local upstreams."`
-	AutoModel     string        `long:"auto-model" choice:"auto" choice:"off" choice:"force" default:"auto" description:"For routes with no explicit 'as <model>', ask the upstream (GET /v1/models) what it serves and rewrite the request's model to it. 'auto' (default) only rewrites when the upstream serves exactly one model; 'force' always takes the first listed; 'off' disables probing."`
+	AutoModel     string        `long:"auto-model" choice:"auto" choice:"off" choice:"force" choice:"only" default:"auto" description:"For routes with no explicit 'as <model>', ask the upstream (GET /v1/models) what it serves and rewrite the request's model to it. 'auto' (default) only rewrites when the upstream serves exactly one model; 'force' always takes the first listed; 'only' maps every request to the one model the upstream serves, follows it when it changes, and answers 503 while the upstream lists several or none; 'off' disables probing."`
 	LogHeaders    bool          `long:"log-headers" description:"Log full request/response headers (verbose, may leak tokens)"`
 	Capture       string        `long:"capture" choice:"raw" choice:"redacted" description:"Capture each request/response to JSONL for later analysis or replay. 'raw' saves bodies as-is (auth headers always redacted); 'redacted' replaces bodies with 'REDACTED_TOKENS=<approx>'."`
 	CaptureDir    string        `long:"capture-dir" description:"Override capture output directory. Default: ~/.kvlab/router/capture/<mode>/"`
+	CaptureInst   string        `long:"capture-instance" description:"Name this router in its capture file names: router-<day>-<instance>.jsonl. Set it to something unique per process (a pod name) when several routers write to one directory; two processes must never append to the same file."`
+	CaptureSplit  bool          `long:"capture-split-api" description:"Write captures to a directory per API under the capture directory: anthropic/, openai/, and other/ for paths that are neither."`
 	CaptureBuffer int           `long:"capture-buffer" default:"512" description:"Async capture channel buffer size; overflow records are dropped and counted."`
 	DrainTimeout  time.Duration `long:"drain-timeout" default:"5m" description:"Grace period on SIGTERM/SIGINT: readiness flips to 503 (pod is removed from Service endpoints) and in-flight requests are allowed to finish. Forced shutdown after this deadline."`
 	UserPrefix    bool          `long:"user-prefix" description:"Enable per-user path prefix routing. When set, requests at /<user>/v1/<rest> route as /v1/<rest> upstream and the leading path segment is captured as the request's user. Lets clients distinguish themselves by setting ANTHROPIC_BASE_URL=http://router:port/<user>. Default off — behavior is unchanged unless this is enabled."`
@@ -262,10 +266,11 @@ func (c *RouterServeCommand) Execute(args []string) error {
 	var hook serve.CaptureHook
 	if c.Capture != "" {
 		dir := resolveCaptureDir(c.CaptureDir, c.Capture)
-		sink, err := newCaptureSink(captureMode(c.Capture), dir, c.CaptureBuffer)
+		sink, err := newCaptureSink(captureMode(c.Capture), dir, c.CaptureInst, c.CaptureSplit, c.CaptureBuffer)
 		if err != nil {
 			return fmt.Errorf("init capture: %w", err)
 		}
+		defer sink.close()
 		hook = &captureAdapter{sink: sink}
 		log.Printf("capture: mode=%s dir=%s buffer=%d", c.Capture, dir, c.CaptureBuffer)
 	}
@@ -382,12 +387,18 @@ type captureAdapter struct {
 	sink *captureSink
 }
 
-func (a *captureAdapter) WantsResponseBody() bool { return a.sink.mode != captureRedacted }
-
 func (a *captureAdapter) Record(ev serve.Captured) {
+	if ev.RespTruncated {
+		log.Printf("capture: [#%d] response exceeded the capture limit; usage may be missing", ev.ID)
+	}
+	if body, err := decompressBody(ev.RespBody, ev.RespHeaders.Get("Content-Encoding")); err != nil {
+		log.Printf("capture: [#%d] response not decoded, storing as received: %v", ev.ID, err)
+	} else {
+		ev.RespBody = body
+	}
 	rec := buildCaptureRecord(a.sink.mode, ev.ID, ev.Started, ev.Request,
 		ev.InboundHeaders, ev.ReqBody, ev.Backend, ev.Pool, ev.ModelOut,
-		ev.Status, ev.RespHeaders, ev.RespBody, ev.Total, ev.Total, nil, ev.User)
+		ev.Status, ev.RespHeaders, ev.RespBody, ev.UpstreamLatency, ev.Total, nil, ev.User)
 	if rec != nil {
 		a.sink.offer(rec)
 	}
@@ -702,11 +713,20 @@ type captureBody struct {
 type captureSink struct {
 	mode    captureMode
 	dir     string
+	inst    string
 	ch      chan *captureRecord
+	done    chan struct{}
 	dropped atomic.Uint64
+	// closeMu orders offers against close: a request that outlives the drain
+	// deadline still records, and must not send on a closed channel.
+	closeMu sync.RWMutex
+	closed  bool
 	mu      sync.Mutex
-	file    *os.File
-	fileDay string
+	// files holds the open file per API directory, all for fileDay. Without
+	// splitAPI there is one, under the empty name.
+	splitAPI bool
+	files    map[string]*os.File
+	fileDay  string
 }
 
 func resolveCaptureDir(override, mode string) string {
@@ -721,27 +741,74 @@ func resolveCaptureDir(override, mode string) string {
 	return filepath.Join(home, ".kvlab", "router", "capture", mode)
 }
 
-func newCaptureSink(mode captureMode, dir string, buf int) (*captureSink, error) {
+// newCaptureSink proves it can create files before returning, so a directory the
+// process cannot write to is a startup failure rather than a log line per lost
+// record.
+func newCaptureSink(mode captureMode, dir, instance string, splitAPI bool, buf int) (*captureSink, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	if buf <= 0 {
 		buf = 512
 	}
-	s := &captureSink{mode: mode, dir: dir, ch: make(chan *captureRecord, buf)}
+	if strings.ContainsAny(instance, `/\`) {
+		return nil, fmt.Errorf("capture instance %q must not contain a path separator", instance)
+	}
+	s := &captureSink{mode: mode, dir: dir, inst: instance, splitAPI: splitAPI, files: map[string]*os.File{},
+		ch: make(chan *captureRecord, buf), done: make(chan struct{})}
+	probe, err := os.CreateTemp(dir, ".writable-*")
+	if err != nil {
+		return nil, fmt.Errorf("capture directory is not writable: %w", err)
+	}
+	probe.Close()
+	if err := os.Remove(probe.Name()); err != nil {
+		return nil, err
+	}
 	go s.run()
 	return s, nil
 }
 
-func (s *captureSink) offer(rec *captureRecord) {
-	select {
-	case s.ch <- rec:
-	default:
-		s.dropped.Add(1)
+// close writes what is still queued and closes the file. Records offered
+// afterwards are dropped.
+func (s *captureSink) close() {
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return
 	}
+	s.closed = true
+	close(s.ch)
+	s.closeMu.Unlock()
+	<-s.done
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeFiles()
+}
+
+func (s *captureSink) closeFiles() {
+	for _, f := range s.files {
+		if err := f.Close(); err != nil {
+			log.Printf("capture close: %v", err)
+		}
+	}
+	clear(s.files)
+}
+
+func (s *captureSink) offer(rec *captureRecord) {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if !s.closed {
+		select {
+		case s.ch <- rec:
+			return
+		default:
+		}
+	}
+	log.Printf("capture: record dropped (%d so far)", s.dropped.Add(1))
 }
 
 func (s *captureSink) run() {
+	defer close(s.done)
 	for rec := range s.ch {
 		if err := s.write(rec); err != nil {
 			log.Printf("capture write: %v", err)
@@ -753,29 +820,47 @@ func (s *captureSink) write(rec *captureRecord) error {
 	day := time.Now().UTC().Format("2006-01-02")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.fileDay != day {
-		if s.file != nil {
-			s.file.Close()
-			s.file = nil
-		}
-		s.fileDay = ""
+	api := ""
+	if s.splitAPI {
+		api = captureAPI(rec.Path, rec.User)
 	}
-	if s.file == nil {
-		path := filepath.Join(s.dir, "router-"+day+".jsonl")
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		if err != nil {
-			return err
-		}
-		s.file = f
-		s.fileDay = day
+	f, err := s.fileFor(day, api)
+	if err != nil {
+		return err
 	}
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	_, err = s.file.Write(data)
+	_, err = f.Write(data)
 	return err
+}
+
+// fileFor returns the open file for day and api, starting new ones when the day
+// turns.
+func (s *captureSink) fileFor(day, api string) (*os.File, error) {
+	if s.fileDay != day {
+		s.closeFiles()
+		s.fileDay = day
+	}
+	if f, ok := s.files[api]; ok {
+		return f, nil
+	}
+	dir := filepath.Join(s.dir, api)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	name := "router-" + day
+	if s.inst != "" {
+		name += "-" + s.inst
+	}
+	f, err := os.OpenFile(filepath.Join(dir, name+".jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	s.files[api] = f
+	return f, nil
 }
 
 // sensitiveHeaders are redacted before any capture or log write. Headers are
@@ -898,6 +983,15 @@ func decompressBody(body []byte, encoding string) ([]byte, error) {
 		return io.ReadAll(zr)
 	case "deflate":
 		zr := flate.NewReader(bytes.NewReader(body))
+		defer zr.Close()
+		return io.ReadAll(zr)
+	case "br":
+		return io.ReadAll(brotli.NewReader(bytes.NewReader(body)))
+	case "zstd":
+		zr, err := zstd.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
 		defer zr.Close()
 		return io.ReadAll(zr)
 	default:

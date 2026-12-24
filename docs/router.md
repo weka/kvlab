@@ -880,7 +880,11 @@ kvlab router serve \
 - Use repeated `--route '<substr>,<substr> => <upstream>[ as <model>]'` rules
   (first match wins) for per-model fan-out instead of one catch-all.
 - `--capture redacted` records traffic under `~/.kvlab/router/capture/redacted/`
-  (override with `--capture-dir`) for later `kvlab router replay-prepare`.
+  (override with `--capture-dir`) for later `kvlab router replay-prepare`. Routers
+  sharing a directory need a distinct `--capture-instance` each, e.g. the pod name.
+  `--capture-split-api` writes `anthropic/`, `openai/` and `other/` directories
+  under it. OpenAI calls use the same record schema; a streamed one has usage only
+  when the client asked for it with `stream_options.include_usage`.
 
 ### Auto-model
 
@@ -898,7 +902,14 @@ auto-model: rewriting every matching request's model to what the pool serves poo
 
 A multi-model upstream is left alone, so this cannot silently collapse a real
 fan-out onto one model. `--auto-model` controls it: `auto` (default), `force`
-(always take the first listed model), `off` (never probe).
+(always take the first listed model), `off` (never probe), `only`.
+
+`only` is for a router dedicated to one single-model upstream. Whatever model a
+client names becomes the one the upstream serves. The listing is re-read on every
+health interval, so redeploying the upstream with another model needs no router
+restart. While the upstream lists several models, or has not answered yet, requests
+get a 503 `pool_model_unresolved` that says why; no name is ever forwarded
+unmapped.
 
 The question is asked of the *pool*, not of one endpoint, and only once a backend
 has passed a health check — so a pool whose first endpoint is dead still resolves

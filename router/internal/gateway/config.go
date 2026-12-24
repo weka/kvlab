@@ -154,6 +154,10 @@ type Target struct {
 	// forwarding — the `as <model>` half of a route rule, and what lets a
 	// client's name for a model differ from the backend's.
 	RewriteModel string
+	// Refusal, when set, is why this pool cannot take requests although its
+	// backends are healthy; the caller gets it as a 503. A route bound to its
+	// pool's only model uses it while there is no such single model.
+	Refusal string
 	// StripAuth drops inbound credentials before forwarding, for upstreams that
 	// are unauthenticated and would reject or log them.
 	StripAuth bool

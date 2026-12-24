@@ -27,18 +27,20 @@ type Captured struct {
 	ModelOut string
 	// User is the caller a per-user path prefix named, empty when the router
 	// does not run with prefixes.
-	User  string
-	Total time.Duration
+	User string
+	// RespTruncated reports that the response outgrew captureBodyLimit, so
+	// RespBody is a prefix and whatever ended the stream is missing from it.
+	RespTruncated bool
+	// UpstreamLatency is the time to the response's first byte or status line;
+	// Total is the time to its last.
+	UpstreamLatency time.Duration
+	Total           time.Duration
 }
 
 // CaptureHook receives each proxied exchange. It is an interface so this
 // package needs to know nothing about capture formats, redaction or sinks —
 // those live in cli/, which owns the schema the replay tooling reads.
 type CaptureHook interface {
-	// WantsResponseBody reports whether response bodies are needed. A redacted
-	// capture keeps none, and teeing one it will discard is pure cost on every
-	// streamed token.
-	WantsResponseBody() bool
 	Record(Captured)
 }
 
@@ -63,7 +65,6 @@ func captureMiddleware(hook CaptureHook, next http.Handler) http.Handler {
 		return next
 	}
 	var seq atomic.Uint64
-	keepBody := hook.WantsResponseBody()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		//clockexempt: measures the exchange for the capture record, not a decision
 		started := time.Now()
@@ -87,21 +88,30 @@ func captureMiddleware(hook CaptureHook, next http.Handler) http.Handler {
 		rctx, ri := obs.WithRouteHolder(r.Context())
 		r = r.WithContext(rctx)
 
-		cw := &captureWriter{ResponseWriter: w, keepBody: keepBody}
+		cw := &captureWriter{ResponseWriter: w}
 		next.ServeHTTP(cw, r)
 
+		//clockexempt: measures the exchange for the capture record, not a decision
+		total := time.Since(started)
+		upstreamLatency := total
+		if !cw.firstWrite.IsZero() {
+			upstreamLatency = cw.firstWrite.Sub(started)
+		}
 		hook.Record(Captured{
 			ID: id, Started: started, Request: r, InboundHeaders: inbound,
 			ReqBody: reqBody, RespHeaders: cw.Header(), RespBody: cw.body.Bytes(),
 			Status: cw.statusOr(http.StatusOK), Pool: ri.Pool, Backend: ri.Backend,
-			//clockexempt: measures the exchange for the capture record, not a decision
-			ModelOut: ri.ModelOut, User: ri.User, Total: time.Since(started),
+			ModelOut: ri.ModelOut, User: ri.User, RespTruncated: cw.truncated,
+			UpstreamLatency: upstreamLatency, Total: total,
 		})
 	})
 }
 
-// captureWriter records the status and, when wanted, tees a bounded prefix of
-// the body.
+// captureWriter records the status, tees a bounded prefix of the body, and
+// notes when the response began.
+//
+// Every capture mode needs the body: a redacted record stores none of it, but
+// its usage, stop reason and output-block sizes are derived from it.
 //
 // It forwards Flush because the responses it wraps are usually SSE streams:
 // without that the chunks pile up and a client sees a whole generation arrive
@@ -109,13 +119,22 @@ func captureMiddleware(hook CaptureHook, next http.Handler) http.Handler {
 // appears to hang.
 type captureWriter struct {
 	http.ResponseWriter
-	status   int
-	keepBody bool
-	body     bytes.Buffer
+	status     int
+	body       bytes.Buffer
+	truncated  bool
+	firstWrite time.Time
+}
+
+func (c *captureWriter) markFirstWrite() {
+	if c.firstWrite.IsZero() {
+		//clockexempt: measures the exchange for the capture record, not a decision
+		c.firstWrite = time.Now()
+	}
 }
 
 func (c *captureWriter) WriteHeader(status int) {
 	c.status = status
+	c.markFirstWrite()
 	c.ResponseWriter.WriteHeader(status)
 }
 
@@ -123,8 +142,11 @@ func (c *captureWriter) Write(b []byte) (int, error) {
 	if c.status == 0 {
 		c.status = http.StatusOK
 	}
-	if c.keepBody && c.body.Len() < captureBodyLimit {
-		c.body.Write(b[:min(len(b), captureBodyLimit-c.body.Len())])
+	c.markFirstWrite()
+	keep := min(len(b), captureBodyLimit-c.body.Len())
+	c.body.Write(b[:keep])
+	if keep < len(b) {
+		c.truncated = true
 	}
 	return c.ResponseWriter.Write(b)
 }
@@ -142,6 +164,8 @@ func (c *captureWriter) statusOr(def int) int {
 	return c.status
 }
 
-// captureBodyLimit bounds the retained response body per record: a capture is a
-// record of an exchange, not a copy of the whole generation.
-const captureBodyLimit = 1 << 20
+// captureBodyLimit bounds the retained response body per record. It is a memory
+// bound per in-flight request, set well above a real generation: usage and the
+// stop reason arrive in a stream's LAST events, so a limit a long answer can
+// reach loses exactly the fields a record is kept for.
+const captureBodyLimit = 16 << 20

@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -40,6 +42,7 @@ const (
 	autoModelAuto  = "auto"  // rewrite only when the pool serves exactly one model
 	autoModelOff   = "off"   // never probe; the client's model is forwarded untouched
 	autoModelForce = "force" // rewrite to the first listed model, however many there are
+	autoModelOnly  = "only"  // rewrite to the sole model, tracked live; refuse requests without one
 )
 
 const (
@@ -125,6 +128,76 @@ func resolveAutoModel(ctx context.Context, mode string, name string, reg *regist
 			"pool", name, "model", picked)
 		return
 	}
+}
+
+// onlyModel binds a route to the single model its pool serves (--auto-model
+// only): whatever name a client sends becomes that model, and a pool serving
+// several is an error the caller sees rather than a name forwarded unmapped.
+//
+// Unlike resolveAutoModel it never settles. The upstream may be redeployed with
+// another model behind the same address, and a name learned once would then be
+// wrong for the life of the router.
+type onlyModel struct {
+	pool    string
+	model   *atomic.Pointer[string]
+	refusal *atomic.Pointer[string]
+	log     *slog.Logger
+}
+
+func (o *onlyModel) follow(ctx context.Context, reg *registry.Registry, cred string, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	for {
+		o.observe(listAllModels(ctx, available(reg), cred))
+		wait := interval
+		if o.refusal.Load() != nil {
+			wait = min(interval, autoModelPoll)
+		}
+		if !sleep(ctx, wait) {
+			return
+		}
+	}
+}
+
+// observe applies one listing. An empty one changes nothing: a pool that is
+// restarting says nothing about which model it serves, and health already
+// governs whether it can be sent requests.
+func (o *onlyModel) observe(models []string) {
+	switch len(models) {
+	case 0:
+	case 1:
+		if prev := o.model.Load(); prev == nil || *prev != models[0] {
+			o.model.Store(&models[0])
+			o.log.Info("auto-model only: every request's model becomes the one the pool serves",
+				"pool", o.pool, "model", models[0])
+		}
+		o.refusal.Store(nil)
+	default:
+		o.refuse(fmt.Sprintf("the router requires its upstream to serve exactly one model, and it serves %d: %s",
+			len(models), strings.Join(models, ", ")))
+	}
+}
+
+func (o *onlyModel) refuse(why string) {
+	if prev := o.refusal.Load(); prev != nil && *prev == why {
+		return
+	}
+	o.refusal.Store(&why)
+	o.log.Error("auto-model only: refusing requests", "pool", o.pool, "reason", why)
+}
+
+// listAllModels is the sorted union of what the backends that answer serve.
+// Backends disagreeing is the same ambiguity as one listing several.
+func listAllModels(ctx context.Context, backends []*registry.Backend, cred string) []string {
+	var all []string
+	for _, b := range backends {
+		if models, err := listModels(ctx, b.URL, cred); err == nil {
+			all = append(all, models...)
+		}
+	}
+	slices.Sort(all)
+	return slices.Compact(all)
 }
 
 // resolveModelSet fills slot with the models a pool serves, once the pool has

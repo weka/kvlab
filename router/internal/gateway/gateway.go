@@ -261,6 +261,11 @@ func (s *Server) inferenceHandler(route dialect.Route, affine bool) http.Handler
 			return
 		}
 
+		if target.Refusal != "" {
+			s.dialect.WriteError(w, http.StatusServiceUnavailable, "pool_model_unresolved", target.Refusal)
+			return
+		}
+
 		if target.Transparent {
 			s.relay(w, r, target, candidates[0], body, auth)
 			return
