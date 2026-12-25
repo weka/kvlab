@@ -20,6 +20,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -100,23 +101,17 @@ type replayPoster struct {
 	// replayTokenScale: the content scale (--replay-token-scale, or the
 	// value calibration accepted); 0 = none. See replaySizing.
 	replayTokenScale float64
+	// replayIDTokens: see replaySizing.IDTokens.
+	replayIDTokens float64
 	// systemFirst: --replay-system-first. Every system/developer message is
 	// moved into the leading system block before the body is built, so no
 	// system message follows a user/assistant/tool turn on the wire.
 	systemFirst bool
 
-	// UUID cache-coherency injection (--verify, router path —
-	// see replay_router_uuid.go). Set directly on the poster after
-	// construction, same rationale as outputRatio/forceVolume above.
-	// uuidEnabled gates everything: false leaves do()/dryDo() byte-for-byte
-	// identical to before this feature existed.
-	//
-	// Both fields below are global and read-only for the poster's lifetime,
-	// which matters because with multi-endpoint routing a single replayPoster
-	// is SHARED across every session whose requests land on that endpoint
-	// (see endpointPicker in auto.go). There is no such thing as "this
-	// poster's session": the caller passes the session's own view in per
-	// request, so nothing session-specific is ever cached here.
+	// uuidEnabled is --verify: score every response against its correct answer
+	// and scan it for other sessions' ids. A poster is shared by every session
+	// whose requests land on its endpoint, so a session's own state comes with
+	// each request and is never kept here.
 	uuidEnabled bool
 	// dumper writes the verbatim exchange when --dump-dir is set; nil
 	// otherwise, and nil is the whole of the feature's cost when off.
@@ -124,103 +119,8 @@ type replayPoster struct {
 	// continueOnContamination mirrors --verify-continue-on-contamination:
 	// false (the default) stops the run on the first leaked marker.
 	continueOnContamination bool
-	// registry is the live marker set, shared by every poster in the run. It
-	// answers "is this UUID one of ours, right now" for leak scoring, and its
-	// refcounts are what make a block shared by concurrent sessions visible
-	// without a corpus pass. See replay_uuid_registry.go.
-	registry *uuidRegistry
-}
-
-// buildInjection returns this call's *uuidInjection, or nil when injection is
-// off, the session has no qualifying turns, or this request has no qualifying
-// turn visible in its message history yet.
-//
-// su is the session's own turn view (see buildSessionUUIDs), passed in per
-// call rather than cached on the poster because a poster may be shared across
-// sessions under multi-endpoint routing.
-//
-// Every VISIBLE qualifying turn in req.Messages gets stamped into StampByHash
-// (keeping every turn's marker warm in KV as later requests repeat it) — see
-// uuidInjection's doc. The recite WINDOW is separate and bounded: the first
-// (visible) turn plus up to 3 most-recent turns EXCLUDING the current turn
-// (the highest-index turn visible in THIS request), deduplicated and capped
-// at 4 (see the package doc in replay_router_uuid.go for the design rationale
-// and edge cases at turns 1-3).
-func (p *replayPoster) buildInjection(req RouterReplayRequest, su *sessionUUIDs) *uuidInjection {
-	if !p.uuidEnabled || su == nil || len(su.uuids) == 0 {
-		return nil
-	}
-	stampByHash := map[string]turnStamp{}
-	var visible []int // turn indices visible in this request, in first-appearance order
-	seenTurn := map[int]bool{}
-	for _, m := range req.Messages {
-		t, ok := su.hashToTurn[m.contentSeed()]
-		if !ok || t < 0 || t >= len(su.uuids) {
-			continue
-		}
-		stampByHash[m.contentSeed()] = turnStamp{Idx: t, UUID: su.uuids[t], Label: fmt.Sprintf("turn-%d", t+1)}
-		if !seenTurn[t] {
-			seenTurn[t] = true
-			visible = append(visible, t)
-		}
-	}
-	if len(visible) == 0 {
-		return nil
-	}
-
-	// The window is sized by THIS request's own captured output budget — see
-	// reciteCapacity. Three cases, and the first is the one that matters:
-	//
-	//   capacity 0  the response cannot carry even one id. No ask is made, no
-	//               scoring happens, and the request is counted as excluded.
-	//   capacity 1  the first turn's id alone. The oldest marker is the one a
-	//               fleet is likeliest to have lost, so a single-id budget is
-	//               spent on the strongest probe available.
-	//   capacity n  the first turn, plus the n-1 most recent EXCLUDING the
-	//               current one, up to reciteMaxRecent.
-	capacity := reciteCapacity(pickMaxTokens(req, p.outputRatio, p.minOutputTokens))
-	if capacity < 1 {
-		// Still returned, with no recite ask: the inline markers stay in the
-		// prompt so the turn keeps its identity in KV for later requests that
-		// CAN afford to ask about it.
-		return &uuidInjection{StampByHash: stampByHash, BudgetShort: true}
-	}
-
-	first := visible[0]
-	window := []int{first}
-	if capacity > 1 {
-		// Everything visible except the current turn is a candidate; the most
-		// recent of those fill whatever the budget has left.
-		var recent []int
-		if len(visible) > 1 {
-			recent = visible[:len(visible)-1]
-		}
-		room := capacity - 1
-		if room > reciteMaxRecent {
-			room = reciteMaxRecent
-		}
-		if len(recent) > room {
-			recent = recent[len(recent)-room:]
-		}
-		for _, t := range recent {
-			if t != first {
-				window = append(window, t)
-			}
-		}
-	}
-
-	labels := make([]string, len(window))
-	reciteUUIDs := make([]string, len(window))
-	for i, t := range window {
-		labels[i] = fmt.Sprintf("turn-%d", t+1)
-		reciteUUIDs[i] = su.uuids[t]
-	}
-
-	return &uuidInjection{
-		StampByHash:  stampByHash,
-		ReciteLabels: labels,
-		ReciteUUIDs:  reciteUUIDs,
-	}
+	// graphs names the owner of a leaked id.
+	graphs *graphOwners
 }
 
 func newReplayPoster(modelSpec string, keys llm.APIKeys, endpointOverride string, runID string, dryRun bool, coldTPS, warmTPS, outputTPS int, estimator *cacheEstimator, dispatched *atomic.Int64) (*replayPoster, error) {
@@ -587,13 +487,11 @@ func (p *replayPoster) sendOnce(ctx context.Context, url string, bodyBytes []byt
 func (p *replayPoster) do(
 	ctx context.Context,
 	req RouterReplayRequest,
-	docs string,
 	turnIdx int,
 	sessionID string,
 	instanceID string,
 	seriesNum int,
 	st *autoState,
-	su *sessionUUIDs,
 ) RequestMetrics {
 	if p.noStream {
 		req.Stream = false
@@ -621,18 +519,18 @@ func (p *replayPoster) do(
 	if p.systemFirst {
 		req = hoistSystemMessages(req)
 	}
-	inj := p.buildInjection(req, su)
 	outputTarget := pickMaxTokens(req, p.outputRatio, p.minOutputTokens)
-
-	var bodyBytes []byte
-	var canonical string
-	var err error
-	switch p.apiType {
-	case "openai", "openai_vllm", "openai_sglang":
-		bodyBytes, canonical, err = buildOpenAIChatCompletionsBody(req, docs, p.model, stampFor(p, req), p.outputRatio, p.minOutputTokens, p.forceVolume, p.sizing(), inj, p.reasoningEffort, p.thinking, p.apiType == "openai_sglang")
-	default:
-		bodyBytes, canonical, err = buildAnthropicMessagesBody(req, docs, p.model, stampFor(p, req), p.outputRatio, p.minOutputTokens, p.forceVolume, p.sizing(), inj)
+	session := req.graph
+	if session == nil {
+		session = newGraphSession() // a request on its own, with no history to continue
 	}
+	graph := session.prompt(req, stampFor(p, req), p.sizing(), outputTarget)
+	if p.uuidEnabled {
+		p.graphs.claim(session, graph.blocks)
+	}
+	canonical := graph.canonical()
+	bodyBytes, err := buildGraphBody(graph, req, p.apiType, p.model, stampFor(p, req), outputTarget, p.forceVolume, p.reasoningEffort, p.thinking)
+	graph.releaseText()
 	// --limit-context compares the capture's prompt tokens, not a chars
 	// heuristic: the replay file records the real prompt size of every
 	// request, and replay content is sized to the captured bytes. InputTokens
@@ -837,57 +735,26 @@ func (p *replayPoster) do(
 		m.Error = fmt.Errorf("empty response from model")
 	}
 	m.LocalCacheRatio = localCacheRatio
+	// A reply with no visible text (a tool call the server withheld) is not
+	// what the model's state holds, so it is no history to continue from.
+	if m.Error == nil && m.ContentOnly+m.ReasoningOnly != "" {
+		session.record(graph.key, graph.answered(&m))
+	}
 
-	// UUID cache-coherency validation (--verify, router path).
-	// consumeOpenAISSE/consumeOpenAIPlain/consumeSSE/consumePlain already
-	// merge reasoning/thinking into m.Response (see their doc comments), so
-	// a single Contains-scan of m.Response covers both — thinking is passed
-	// as "" here, mirroring the dataset path's own call shape.
-	//
-	// Two independent checks, mirroring the cache-coherency eval's two
-	// reported tests: per-UUID PRESENCE (Contains anywhere in the response,
-	// scored against inj.ReciteUUIDs — this request's recite WINDOW, not the
-	// session's full turn history) and output CONFORMITY (the FIRST LINE of
-	// the response is exactly the ordered, comma-joined window UUID list —
-	// see firstLineConformity/matchesExpectedUUIDList). Cross-contamination
-	// uses findLeakedUUIDsByOwner (replay_uuid.go), an O(response) reverse-
-	// map scan — NOT FindLeakedUUIDs, whose O(population) iteration over
-	// every session's UUID set no longer fits once turns (not sessions) are
-	// the stamping unit.
-	//
-	// Gated on inj.Recite, NOT just inj != nil: buildInjection returns a
-	// non-nil *uuidInjection whenever ANY qualifying turn is visible in this
-	// request (it always stamps every visible turn inline, so those stamps
-	// stay warm in KV across the session — see the package doc in
-	// replay_router_uuid.go), but only inj.Recite (reciteEveryRequest ||
-	// isLastRequest) says the model was actually ASKED to recite this turn.
-	// Scoring a non-recite turn would count "the model didn't volunteer the
-	// UUID list" as a PRESENCE_MISS/conformity failure even though nothing
-	// asked it to.
-	// Contamination is scored on EVERY completed request, including ones
-	// carrying no marker of their own.
-	//
-	// A leak needs no cooperation from the model and no marker in the prompt:
-	// it is a live marker in the response that this request did not send.
-	// Scoring it behind the recite ask made coverage a function of what the
-	// model was asked for — 18% of a measured run was never checked, because
-	// a request whose visible history holds no qualifying user turn produced
-	// no injection at all — and the resulting zero read as if it covered the
-	// run. Requests carrying nothing of their own are in fact the cleanest
-	// signal available: own is empty, so any live marker in the response is
-	// unambiguously another session's.
+	// --verify: every completed response is scored against its correct answer,
+	// and scanned for ids that other kvlab prompts defined and this one did not.
+	// A leak needs no cooperation from the model, so the scan covers responses
+	// too short to be scored as well.
+	var ids []string // the prompt's, listed only to explain a fault: it costs more than finding one
 	if p.uuidEnabled && m.Error == nil && !m.IsEmpty {
-		var own map[string]bool
-		if inj != nil {
-			own = make(map[string]bool, len(inj.StampByHash))
-			for _, st := range inj.StampByHash {
-				own[st.UUID] = true
-			}
-		}
 		m.LeakChecked = true
-		m.LeakedUUIDs = findLeakedUUIDs(m.Response, "", own, p.registry)
 		m.GarbageChecked = true
 		g := classifyGarbageFor(m.Response, promptHasReplacement(bodyBytes))
+		m.LeakedUUIDs = graph.graphLeaks(m.Response)
+		score := graph.score(answerChannel(&m), m.UsageData.OutputTokens.Count >= outputTarget)
+		if g.bad() || len(m.LeakedUUIDs) > 0 || slices.Contains(score.Found, false) {
+			ids = graph.ids()
+		}
 		m.EchoedReplacement = g.EchoedReplacement
 		if g.bad() {
 			m.ResponseGarbage = true
@@ -900,13 +767,15 @@ func (p *replayPoster) do(
 			// guid positions say whether the answer was already complete
 			// before the noise began.
 			guidsBefore, guidsAsked := 0, 0
-			if inj != nil {
-				guidsAsked = len(inj.ReciteUUIDs)
-				for _, u := range inj.ReciteUUIDs {
-					if i := strings.Index(m.Response, u); i >= 0 && i+len(u) <= g.FirstByte {
-						guidsBefore++
-					}
+			guidsAsked = len(score.Expected)
+			for _, u := range score.Expected {
+				if i := strings.Index(m.Response, u); i >= 0 && i+len(u) <= g.FirstByte {
+					guidsBefore++
 				}
+			}
+			own := make(map[string]bool, len(ids))
+			for _, id := range ids {
+				own[id] = true
 			}
 			var verdict string
 			m.GarbageVerdict, verdict = garbageVerdictOf(m.Response, g, own)
@@ -917,48 +786,19 @@ func (p *replayPoster) do(
 				g.FirstOffset, g.LastOffset, g.TotalRunes, g.CleanAfter, guidsBefore, guidsAsked, g.Excerpt, verdict)
 		}
 		if len(m.LeakedUUIDs) > 0 {
-			p.reportContamination(m.LeakedUUIDs, inj, su, seriesNum, sessionID, instanceID, turnIdx, st)
+			p.reportContamination(m.LeakedUUIDs, len(score.Expected), len(ids), session, seriesNum, sessionID, instanceID, turnIdx, st)
 		}
-		// Contamination is unaffected by the output budget: a leaked marker
-		// arrives whether or not anything was asked for.
-		m.ReciteBudgetShort = inj != nil && inj.BudgetShort
-	}
-
-	// Presence and conformity stay gated on inj.Recite, which is the right
-	// gate for them: buildInjection returns non-nil whenever any qualifying
-	// turn is visible (it always stamps them inline so they stay warm in KV),
-	// but only Recite says the model was ASKED to repeat this turn. Scoring a
-	// turn nobody asked about would count "the model did not volunteer a
-	// list" as a presence miss.
-	if inj != nil && !inj.BudgetShort && m.Error == nil && !m.IsEmpty {
-		m.ConvIdx = sessionIdx
-		m.ExpectedUUIDs = append([]string(nil), inj.ReciteUUIDs...)
-		m.UUIDFound = make([]bool, len(inj.ReciteUUIDs))
-		for i, u := range inj.ReciteUUIDs {
-			m.UUIDFound[i] = strings.Contains(m.Response, u)
-			if !m.UUIDFound[i] &&
-				(strings.Contains(m.ContentOnly, u) || strings.Contains(m.ReasoningOnly, u)) {
-				// Present is the union of content, reasoning and merged:
-				// m.Response appends content then reasoning per delta, so a
-				// server delta carrying both (several engine steps coalesced
-				// across </think>) splits a UUID that is intact in one
-				// channel. A scoring artifact, not a miss.
-				m.UUIDFound[i] = true
-				m.UUIDRecoveredPerChannel++
+		// A budget that ends before the first ancestor is due nothing, and is
+		// neither right nor wrong.
+		if m.ReciteBudgetShort = len(score.Expected) == 0; !m.ReciteBudgetShort {
+			m.ConvIdx = sessionIdx
+			m.ExpectedUUIDs, m.UUIDFound, m.ExactMatch = score.Expected, score.Found, score.exact()
+			m.AnswerLines, m.InvalidLines = score.Lines, score.Invalid
+			m.MissSubstituted, m.MissAbsent = score.wrong(), score.Missing
+			if m.MissSubstituted > 0 {
+				m.MissStrays = findStrays(m.Response, m.ContentOnly, m.ReasoningOnly, score.Expected, ids)
 			}
 		}
-		// Ordering is scored per channel, not on m.Response: that string
-		// carries the reasoning trace ahead of the content, which fails a
-		// prefix test even when the content leads with the list correctly.
-		m.ExactMatch = conformsAnyChannel(m.ContentOnly, m.ReasoningOnly, m.Response, inj.ReciteUUIDs)
-		// Attribute every miss while the injection is still in hand: only here
-		// is it known which markers this request actually sent.
-		cls := classifyRecite(m.Response, inj, m.UUIDFound)
-		m.MissSubstituted, m.MissAbsent = cls.Substituted, cls.Absent
-		if cls.Substituted > 0 {
-			m.MissStrays = findStrays(m.Response, m.ContentOnly, m.ReasoningOnly, inj)
-		}
-		m.ReciteEchoedTags, m.ReciteNoIDs = cls.EchoedTags, cls.NoIDs
 	}
 
 	// Written after scoring, so the derived verdict and the bytes it came from
@@ -970,7 +810,7 @@ func (p *replayPoster) do(
 			missed = missed || !f
 		}
 		if m.ResponseGarbage || missed || len(m.LeakedUUIDs) > 0 {
-			m.repro = p.reproExchangeFor(&m, req, inj, attemptURL, xRequestID, sessionID, instanceID,
+			m.repro = p.reproExchangeFor(&m, req, ids, graph.answerText, attemptURL, xRequestID, sessionID, instanceID,
 				seriesNum, turnIdx, startTime, resp, bodyBytes, respCapture.Bytes())
 		}
 	}
@@ -982,10 +822,10 @@ func (p *replayPoster) do(
 			Expected: m.ExpectedUUIDs, Found: m.UUIDFound, Leaked: m.LeakedUUIDs,
 			ExactMatch: m.ExactMatch, LeakChecked: m.LeakChecked,
 			MissSubstituted: m.MissSubstituted, MissAbsent: m.MissAbsent, Strays: m.MissStrays,
-			ReciteEchoedTags: m.ReciteEchoedTags, ReciteNoIDs: m.ReciteNoIDs,
+			AnswerLines: m.AnswerLines, InvalidLines: m.InvalidLines,
 			BudgetShort: m.ReciteBudgetShort, Garbage: m.ResponseGarbage, GarbageVerdict: m.GarbageVerdict,
 			Error: errString(m.Error),
-		}, bodyBytes, respCapture.Bytes(), mergedResponse(m.Response, respCapture.Bytes()))
+		}, bodyBytes, respCapture.Bytes(), m.Response)
 	}
 	return m
 }
@@ -1022,7 +862,7 @@ func consumeSSE(body io.Reader, startTime time.Time, m *RequestMetrics) {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 1<<16), 16<<20)
 	var firstToken sync.Once
-	var resp strings.Builder
+	var resp, contentOnly, reasoningOnly strings.Builder
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if !bytes.HasPrefix(line, []byte("data: ")) {
@@ -1073,6 +913,8 @@ func consumeSSE(body io.Reader, startTime time.Time, m *RequestMetrics) {
 					}
 					resp.WriteString(d.Text)
 					resp.WriteString(d.Thinking)
+					contentOnly.WriteString(d.Text)
+					reasoningOnly.WriteString(d.Thinking)
 				}
 			}
 		case "message_delta":
@@ -1112,6 +954,8 @@ func consumeSSE(body io.Reader, startTime time.Time, m *RequestMetrics) {
 	}
 	m.TotalResponseTime = time.Since(startTime)
 	m.Response = resp.String()
+	m.ContentOnly = contentOnly.String()
+	m.ReasoningOnly = reasoningOnly.String()
 }
 
 // ---- OpenAI SSE consumption ----
@@ -1135,6 +979,7 @@ func consumeOpenAISSE(body io.Reader, startTime time.Time, m *RequestMetrics) {
 	var resp strings.Builder
 	var contentOnly strings.Builder
 	var reasoningOnly strings.Builder
+	m.ReasoningKey = "reasoning_content"
 	exactOut := false // per-chunk usage seen: streamed token count is exact
 
 	for scanner.Scan() {
@@ -1201,8 +1046,8 @@ func consumeOpenAISSE(body io.Reader, startTime time.Time, m *RequestMetrics) {
 			delta := chunk.Choices[0].Delta
 			content := delta.Content
 			reasoning := delta.ReasoningContent
-			if reasoning == "" {
-				reasoning = delta.Reasoning
+			if reasoning == "" && delta.Reasoning != "" {
+				reasoning, m.ReasoningKey = delta.Reasoning, "reasoning"
 			}
 			if content != "" || reasoning != "" {
 				firstToken.Do(func() {
@@ -1239,8 +1084,8 @@ func consumeOpenAISSE(body io.Reader, startTime time.Time, m *RequestMetrics) {
 // message.reasoning, the vLLM field name) into m.Response ahead of
 // message.content — a non-streaming reasoning-model response carries its
 // full reasoning text on the message object rather than as incremental
-// deltas, and skipping it here would make a UUID recited/leaked only in the
-// reasoning channel invisible to the presence/leak scan.
+// deltas, and skipping it here would make an id given or leaked only in the
+// reasoning channel invisible to the leak scan.
 func consumeOpenAIPlain(body io.Reader, startTime time.Time, m *RequestMetrics) {
 	b, err := io.ReadAll(body)
 	if err != nil {
@@ -1283,8 +1128,9 @@ func consumeOpenAIPlain(body io.Reader, startTime time.Time, m *RequestMetrics) 
 	if len(resp.Choices) > 0 {
 		msg := resp.Choices[0].Message
 		reasoning := msg.ReasoningContent
-		if reasoning == "" {
-			reasoning = msg.Reasoning
+		m.ReasoningKey = "reasoning_content"
+		if reasoning == "" && msg.Reasoning != "" {
+			reasoning, m.ReasoningKey = msg.Reasoning, "reasoning"
 		}
 		m.Response = reasoning + msg.Content
 		m.ContentOnly = msg.Content
@@ -1312,8 +1158,8 @@ func consumeOpenAIPlain(body io.Reader, startTime time.Time, m *RequestMetrics) 
 // this merges "thinking" content blocks into m.Response alongside "text"
 // blocks — a non-streaming extended-thinking response carries its thinking
 // block(s) as ordinary entries in the content array (field "thinking", not
-// "text"), and skipping them here would make a UUID recited/leaked only in
-// the thinking channel invisible to the presence/leak scan.
+// "text"), and skipping them here would make an id given or leaked only in
+// the thinking channel invisible to the leak scan.
 func consumePlain(body io.Reader, startTime time.Time, m *RequestMetrics) {
 	b, err := io.ReadAll(body)
 	if err != nil {
@@ -1339,16 +1185,20 @@ func consumePlain(body io.Reader, startTime time.Time, m *RequestMetrics) {
 		m.Error = err
 		return
 	}
-	var sb strings.Builder
+	var sb, contentOnly, reasoningOnly strings.Builder
 	for _, c := range resp.Content {
 		switch c.Type {
 		case "text":
 			sb.WriteString(c.Text)
+			contentOnly.WriteString(c.Text)
 		case "thinking":
 			sb.WriteString(c.Thinking)
+			reasoningOnly.WriteString(c.Thinking)
 		}
 	}
 	m.Response = sb.String()
+	m.ContentOnly = contentOnly.String()
+	m.ReasoningOnly = reasoningOnly.String()
 	m.UsageData = buildReplayUsage(resp.Usage.InputTokens+resp.Usage.CacheReadInputTokens+resp.Usage.CacheCreationInputTokens, resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens)
 }
 
@@ -1378,34 +1228,27 @@ func dryRunDurations(coldTokens, warmTokens, outputTokens, coldTPS, warmTPS, out
 func (p *replayPoster) dryDo(
 	ctx context.Context,
 	req RouterReplayRequest,
-	docs string,
 	turnIdx int,
 	sessionID string,
 	instanceID string,
 	seriesNum int,
 	st *autoState,
-	su *sessionUUIDs,
 ) RequestMetrics {
-	// Build canonical string for estimator and compute ratio. Injection is
-	// threaded through purely so the canonical text (and therefore the
-	// cache-ratio estimate) stays consistent with a real do() call for the
-	// same request — dry-run never makes a real request, so there's no
-	// response to validate.
 	if exceedsLimitContext(req, p.limitContext) {
 		return RequestMetrics{Skipped: true, CapturedInputTokens: req.InputTokens}
 	}
 	if p.systemFirst {
 		req = hoistSystemMessages(req)
 	}
-	inj := p.buildInjection(req, su)
-	var canonical string
-	var body []byte
-	switch p.apiType {
-	case "openai", "openai_vllm", "openai_sglang":
-		body, canonical, _ = buildOpenAIChatCompletionsBody(req, docs, p.model, stampFor(p, req), p.outputRatio, p.minOutputTokens, p.forceVolume, p.sizing(), inj, p.reasoningEffort, p.thinking, p.apiType == "openai_sglang")
-	default:
-		body, canonical, _ = buildAnthropicMessagesBody(req, docs, p.model, stampFor(p, req), p.outputRatio, p.minOutputTokens, p.forceVolume, p.sizing(), inj)
+	session := req.graph
+	if session == nil {
+		session = newGraphSession()
 	}
+	maxTokens := pickMaxTokens(req, p.outputRatio, p.minOutputTokens)
+	graph := session.prompt(req, stampFor(p, req), p.sizing(), maxTokens)
+	canonical := graph.canonical()
+	body, _ := buildGraphBody(graph, req, p.apiType, p.model, stampFor(p, req), maxTokens, p.forceVolume, p.reasoningEffort, p.thinking)
+	session.record(graph.key, graphTurn{query: graph.query, content: graph.answerText})
 	var ratio float64
 	if p.estimator != nil {
 		ratio = p.estimator.Observe(canonical)
@@ -1456,7 +1299,7 @@ func (p *replayPoster) dryDo(
 
 // sizing is this poster's content sizing (see replaySizing).
 func (p *replayPoster) sizing() replaySizing {
-	return replaySizing{CharsPerToken: p.replayCharsPerToken, Scale: p.replayTokenScale}
+	return replaySizing{CharsPerToken: p.replayCharsPerToken, Scale: p.replayTokenScale, IDTokens: p.replayIDTokens}
 }
 
 // exceedsLimitContext reports whether req is over --limit-context (limit > 0):
@@ -1547,13 +1390,10 @@ func errString(err error) string {
 // reportContamination prints everything known about a leaked marker, then —
 // unless the run opted out — arms the stop.
 //
-// Printed in full in BOTH modes, because the event is rare enough to be
-// precious: the eleven-hour run that motivated this saw exactly one in 65771
-// scanned responses, and its summary line said nothing but "1". Everything a
-// person needs to chase it is known right here — the marker, both sessions,
-// and the file indices that replay exactly this pair — and by the time the
-// summary prints, the holder may have retired and the registry forgotten it.
-func (p *replayPoster) reportContamination(leaked []string, inj *uuidInjection, su *sessionUUIDs,
+// Printed in full in BOTH modes: the event is rare enough to be precious, and
+// everything a person needs to chase it is known right here — the id, both
+// sessions, and the file indices that replay exactly this pair.
+func (p *replayPoster) reportContamination(leaked []string, due, defined int, session *graphSession,
 	seriesNum int, sessionID, instanceID string, turnIdx int, st *autoState) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n[verify] CROSS_CONTAMINATION detected (%d marker(s))\n", len(leaked))
@@ -1564,23 +1404,16 @@ func (p *replayPoster) reportContamination(leaked []string, inj *uuidInjection, 
 			u = u[:i]
 		}
 		fmt.Fprintf(&b, "  leaked marker : %s\n", u)
-		if e := p.registry.lookup(u); e != nil {
-			fmt.Fprintf(&b, "    owner       : series=%d session=%s file-index=%d pass=%d live-holders=%d\n",
-				e.holder.Series, e.holder.SessionID, e.holder.FileIdx, e.holder.Pass, e.n.Load())
-			repro[e.holder.FileIdx] = true
-		} else {
-			fmt.Fprintf(&b, "    owner       : (already retired from the registry)\n")
+		from := p.graphs.origin(u, session)
+		fmt.Fprintf(&b, "    owner       : %s\n", from)
+		if from.Sessions > 0 && !from.Same {
+			repro[from.First.FileIdx] = true
 		}
 	}
 	fmt.Fprintf(&b, "  this request  : series=%d session=%s file-index=%d pass=%d instance=%s turn=%d\n",
-		seriesNum, sessionID, suFileIdx(su), suPass(su), instanceID, turnIdx)
-	if inj != nil {
-		fmt.Fprintf(&b, "  expected here : %d recite id(s), %d marker(s) in this prompt\n",
-			len(inj.ReciteUUIDs), len(inj.StampByHash))
-	}
-	if su != nil {
-		repro[su.fileIdx] = true
-	}
+		seriesNum, sessionID, session.self.FileIdx, session.self.Pass, instanceID, turnIdx)
+	fmt.Fprintf(&b, "  expected here : %d id(s) due, %d defined in this prompt\n", due, defined)
+	repro[session.self.FileIdx] = true
 	idxs := make([]int, 0, len(repro))
 	for i := range repro {
 		idxs = append(idxs, i)
@@ -1599,20 +1432,4 @@ func (p *replayPoster) reportContamination(leaked []string, inj *uuidInjection, 
 		st.contaminationStop.Store(true)
 	}
 	fmt.Fprint(os.Stderr, b.String())
-}
-
-// suFileIdx / suPass tolerate a nil view: a request with no qualifying turn
-// still leak-scans, and a leak there must not panic the report.
-func suFileIdx(su *sessionUUIDs) int {
-	if su == nil {
-		return -1
-	}
-	return su.fileIdx
-}
-
-func suPass(su *sessionUUIDs) int {
-	if su == nil {
-		return 0
-	}
-	return su.pass
 }

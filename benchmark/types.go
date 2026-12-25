@@ -78,14 +78,10 @@ type RequestMetrics struct {
 	// check that cares about ORDER, because a model that emits reasoning
 	// streams it BEFORE its content and it lands at the front of Response.
 	//
-	// Score presence against Response, ordering against ContentOnly and
-	// ReasoningOnly. Both are empty when a consumer does not split the
-	// channels — callers fall back to Response.
+	// A replay answer is read from ContentOnly, or ReasoningOnly when there is no
+	// content. Both are empty when a consumer does not split the channels.
 	ContentOnly string
-	// ReasoningOnly is the reasoning/thinking trace alone. Ordering is scored
-	// leniently: a model that opens its reasoning with the recited list has
-	// demonstrated the same recall as one that opens its content with it, and
-	// which channel it chose is a serving-stack detail, not a cache result.
+	// ReasoningOnly is the reasoning/thinking trace alone.
 	ReasoningOnly    string
 	IsImplicitCached bool    // True if TTFT is 50%+ faster than baseline for this series
 	IsEmpty          bool    // True if the response body was empty (potential server error)
@@ -110,35 +106,31 @@ type RequestMetrics struct {
 	WireInputBytes      int
 	RetryWait           time.Duration
 
+	// ReasoningKey is the field the server returned ReasoningOnly in
+	// (reasoning_content or reasoning), so history can send it back the same.
+	ReasoningKey string
+
 	// UUID validation (router-replay --verify only). All nil/zero
 	// when the feature is off (default) or on the synthetic path, which never
 	// populates these.
-	ConvIdx       int      // session index within cfg.replayUUIDSets (== seriesNum-1)
-	ExpectedUUIDs []string // this session's own N-UUID list, in order
-	UUIDFound     []bool   // parallel to ExpectedUUIDs: whether each was found in Response or thinking
+	ConvIdx       int      // seriesNum-1
+	ExpectedUUIDs []string // the ids due, in answer order (graphScore)
+	UUIDFound     []bool   // parallel to ExpectedUUIDs: whether each is where it is due
 	// LeakChecked records that this request's response WAS scanned for
-	// contamination, which is a different population from the recite-scored
+	// contamination, which is a different population from the scored
 	// requests below: a zero contamination count is only meaningful against
 	// the number of responses actually looked at.
 	LeakChecked bool
-	// ReciteBudgetShort marks a request whose captured output budget could not
-	// carry even one id, so presence was never asked and must not be scored.
-	// Counted and reported separately: an unanswerable question recorded as a
-	// miss would read as a coherency failure.
+	// ReciteBudgetShort marks a request whose output budget ended before the
+	// first id due. It is not scored, and counted separately.
 	ReciteBudgetShort bool
-	// Miss attribution and ask-quality signals — see classifyRecite. A raw
-	// PRESENCE_MISS count sums unrelated causes; these separate them so a
-	// prompt defect can never be read as a cache result.
+	// Of the ids due and not found, MissSubstituted have another id in their
+	// place and MissAbsent have nothing (graphScore).
 	MissSubstituted int
 	MissAbsent      int
-	// UUIDRecoveredPerChannel counts UUIDs found intact in one channel but
-	// split in the merged Response (a miss under merged-only scoring).
-	UUIDRecoveredPerChannel int
 	// MissStrays: the non-asked own-prompt markers the response carried (the
 	// evidence for MissSubstituted), with turn index and channel.
-	MissStrays       []strayMarker
-	ReciteEchoedTags bool
-	ReciteNoIDs      bool
+	MissStrays []strayMarker
 	// GarbageChecked records that this response WAS scanned for corruption,
 	// which is what makes "no garbage" different from "never looked". It is
 	// also the population the per-series garbage run is measured over: an
@@ -158,6 +150,8 @@ type RequestMetrics struct {
 	// EchoedReplacement: U+FFFD runes in the response not scored as garbage
 	// because the prompt carried U+FFFD too (classifyGarbageFor).
 	EchoedReplacement int
-	LeakedUUIDs       []string // "uuid(series=N)" entries for any OTHER session's UUID found here
-	ExactMatch        bool     // content OR reasoning opens with the ordered, comma-joined ExpectedUUIDs list (output conformity)
+	LeakedUUIDs       []string // ids another kvlab prompt defined and this request's did not
+	AnswerLines       int      // lines in the response
+	InvalidLines      int      // of those, lines that are no correct line of the answer
+	ExactMatch        bool     // every id due is there and every line of the response is part of the answer
 }

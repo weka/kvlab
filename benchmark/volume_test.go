@@ -99,11 +99,7 @@ func TestCapturedInputBytes(t *testing.T) {
 	}
 }
 
-// The posted body is held to the captured bytes: an Anthropic body for a
-// replay request lands within its fixed extras (stamp, instruction, length
-// ask, model/max_tokens keys) of the capture; the OpenAI body differs by its
-// lighter message structure, its heavier tool wrapper and the thinking
-// signatures it cannot carry.
+// The posted body is held to the captured bytes on both wire formats.
 func TestWireBytesNearCaptured(t *testing.T) {
 	req := RouterReplayRequest{
 		MaxTokens: 8,
@@ -117,15 +113,14 @@ func TestWireBytesNearCaptured(t *testing.T) {
 		},
 	}
 	captured := req.capturedInputBytes()
-	anth, _, _ := buildAnthropicMessagesBody(req, volumeDocs, "m", "run1", 0, 0, false, replaySizing{}, nil)
-	oa, _, _ := buildOpenAIChatCompletionsBody(req, volumeDocs, "m", "run1", 0, 0, false, replaySizing{}, nil, "", "", false)
-	// The <200B header system block is not sent (effectiveSystemBlocks).
-	if d := len(anth) - (captured - 120); d < 0 || d > 600 {
-		t.Errorf("anthropic body %d bytes vs captured %d (less 120B header): off by %d", len(anth), captured-120, d)
-	}
-	// OpenAI has no place for a thinking signature, so it is not sent.
-	sig := len(buildMessageContent(req.Messages[1], volumeDocs, replaySizing{}, nil)[0]["signature"].(string))
-	if d := len(oa) - (captured - 120 - sig); d > 1500 || d < -1500 {
-		t.Errorf("openai body %d bytes vs captured %d: off by %d", len(oa), captured-120, d)
+	// Not sent: the <200B header system block and the thinking signature, and
+	// what the example, its answer and the query take is given back by the blocks
+	// after them. Added: the instruction, the stamp and its tool.
+	unsent := 120 + req.Messages[1].Bytes - messageBudget(req.Messages[1], replaySizing{})
+	for _, api := range []string{"anthropic", "openai"} {
+		got := len(wireBytes(t, req, api, "run1", replaySizing{}))
+		if d := got - (captured - unsent); d < -300 || d > 2500 {
+			t.Errorf("%s body %d bytes vs captured %d less %d unsent: off by %d", api, got, captured, unsent, d)
+		}
 	}
 }

@@ -445,10 +445,8 @@ func recordReplayRequest(
 		uuidExpectedCount > 0, uuidFoundCount < uuidExpectedCount)
 	st.repro.observe(&metrics, uuidExpectedCount > 0, uuidFoundCount < uuidExpectedCount)
 	if metrics.LeakChecked {
-		// Counted separately from valReqs: contamination is scored on every
-		// completed request, presence only on those asked to recite, and
-		// reporting one count against the other's denominator is what made
-		// an 18%-uncovered run read as fully checked.
+		// Counted separately from valReqs: every completed response is scanned
+		// for leaks, but ids are due only where the budget has room for one.
 		st.valLeakCheckedReqs.Add(1)
 		if uuidLeakedCount > 0 {
 			st.valCrossContamUUIDs.Add(int64(uuidLeakedCount))
@@ -456,10 +454,10 @@ func recordReplayRequest(
 		}
 	}
 	if uuidExpectedCount > 0 {
+		st.valByContext.observe(&metrics)
 		st.valReqs.Add(1)
 		st.valUUIDChecks.Add(int64(uuidExpectedCount))
 		st.valUUIDFound.Add(int64(uuidFoundCount))
-		st.valRecoveredPerChan.Add(int64(metrics.UUIDRecoveredPerChannel))
 		if metrics.ExactMatch {
 			st.valExactMatchReqs.Add(1)
 		}
@@ -468,12 +466,6 @@ func recordReplayRequest(
 			st.valPresenceMissReqs.Add(1)
 			st.valMissSubstituted.Add(int64(metrics.MissSubstituted))
 			st.valMissAbsent.Add(int64(metrics.MissAbsent))
-		}
-		if metrics.ReciteEchoedTags {
-			st.valEchoedTagsReqs.Add(1)
-		}
-		if metrics.ReciteNoIDs {
-			st.valNoIDsReqs.Add(1)
 		}
 	}
 
@@ -571,41 +563,40 @@ func recordReplayRequest(
 			errMsg = metrics.Error.Error()
 		}
 		rec := requestDataRecord{
-			StartTime:               reqStart,
-			EndTime:                 reqEnd,
-			TTFT:                    float64(metrics.TimeToFirstToken.Milliseconds()),
-			ResponseMs:              float64(metrics.TotalResponseTime.Milliseconds()),
-			Model:                   cfg.Model,
-			SeriesGUID:              metrics.SeriesGUID,
-			XRequestID:              metrics.XRequestID,
-			SeriesNum:               metrics.SeriesNum,
-			RequestNum:              metrics.RequestNum,
-			Slot:                    slotNum(metrics.Slot),
-			SessionRun:              sessionRun(metrics.Slot),
-			ThinkPauseMs:            metrics.ThinkPause.Milliseconds(),
-			Retries429:              metrics.Retries429,
-			RetryWaitMs:             metrics.RetryWait.Milliseconds(),
-			ReadyMs:                 unixMilliOrZero(metrics.ReadyAt),
-			SentMs:                  unixMilliOrZero(metrics.SentAt),
-			SlotHot:                 metrics.Slot.Hot,
-			Turn:                    metrics.CycleNum,
-			CacheHit:                cacheHit,
-			CacheHitRatio:           cacheHitRatio,
-			ServerCacheConfirmed:    serverCacheConfirmed,
-			IsColdStart:             isCold,
-			InputTokens:             metrics.UsageData.InputTokens.Count,
-			OutputTokens:            metrics.UsageData.OutputTokens.Count,
-			CachedTokens:            metrics.UsageData.CachedTokens.Count,
-			IsError:                 isErr,
-			ErrorMessage:            errMsg,
-			ErrorKind:               errorKindOf(metrics.Error),
-			IsEmpty:                 metrics.IsEmpty,
-			LocalCacheRatio:         metrics.LocalCacheRatio,
-			UUIDExpected:            uuidExpectedCount,
-			UUIDFound:               uuidFoundCount,
-			UUIDRecoveredPerChannel: metrics.UUIDRecoveredPerChannel,
-			UUIDLeaked:              uuidLeakedCount,
-			UUIDExactMatch:          metrics.ExactMatch,
+			StartTime:            reqStart,
+			EndTime:              reqEnd,
+			TTFT:                 float64(metrics.TimeToFirstToken.Milliseconds()),
+			ResponseMs:           float64(metrics.TotalResponseTime.Milliseconds()),
+			Model:                cfg.Model,
+			SeriesGUID:           metrics.SeriesGUID,
+			XRequestID:           metrics.XRequestID,
+			SeriesNum:            metrics.SeriesNum,
+			RequestNum:           metrics.RequestNum,
+			Slot:                 slotNum(metrics.Slot),
+			SessionRun:           sessionRun(metrics.Slot),
+			ThinkPauseMs:         metrics.ThinkPause.Milliseconds(),
+			Retries429:           metrics.Retries429,
+			RetryWaitMs:          metrics.RetryWait.Milliseconds(),
+			ReadyMs:              unixMilliOrZero(metrics.ReadyAt),
+			SentMs:               unixMilliOrZero(metrics.SentAt),
+			SlotHot:              metrics.Slot.Hot,
+			Turn:                 metrics.CycleNum,
+			CacheHit:             cacheHit,
+			CacheHitRatio:        cacheHitRatio,
+			ServerCacheConfirmed: serverCacheConfirmed,
+			IsColdStart:          isCold,
+			InputTokens:          metrics.UsageData.InputTokens.Count,
+			OutputTokens:         metrics.UsageData.OutputTokens.Count,
+			CachedTokens:         metrics.UsageData.CachedTokens.Count,
+			IsError:              isErr,
+			ErrorMessage:         errMsg,
+			ErrorKind:            errorKindOf(metrics.Error),
+			IsEmpty:              metrics.IsEmpty,
+			LocalCacheRatio:      metrics.LocalCacheRatio,
+			UUIDExpected:         uuidExpectedCount,
+			UUIDFound:            uuidFoundCount,
+			UUIDLeaked:           uuidLeakedCount,
+			UUIDExactMatch:       metrics.ExactMatch,
 		}
 		rec.applyVolume(&metrics)
 		rec.applyKV(&metrics)

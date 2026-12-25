@@ -1,8 +1,7 @@
 package benchmark
 
 // Path-agnostic UUID-based response validation primitives, shared by the
-// router-replay UUID cache-coherency check (replay_router_uuid.go,
-// --verify + --router-replay-file) and the cache-coherency eval
+// router replay (uuidRe, see replay_graph.go) and the cache-coherency eval
 // CLI (cli/eval_commands.go). Distinct UUIDs are stamped somewhere in a
 // request's content; the model is later asked (directly or implicitly) to
 // recall them, and the response is scored for presence (did it recall its
@@ -20,64 +19,10 @@ import (
 )
 
 // uuidRe matches a canonical hyphenated UUID string (8-4-4-4-12 hex digits).
-// Used by findLeakedUUIDsByOwner to pull UUID-shaped substrings out of a
+// Used to pull UUID-shaped substrings out of a
 // response/thinking blob without needing to know the candidate set up
 // front.
 var uuidRe = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
-
-// findLeakedUUIDs scans resp and thinking for UUID-shaped substrings and
-// flags any that is a LIVE marker (some session currently holds it — see
-// uuidRegistry) which THIS request's own prompt did not carry.
-//
-// The comparison is against the prompt, not against a session's assigned
-// set. What the request sent is known exactly, so no ownership table and no
-// corpus-wide pass is needed to decide whether a marker belongs here; and
-// because a marker is derived from its block hash, a block two sessions
-// genuinely share yields the same marker in both, so each holds it
-// legitimately and neither is flagged for reciting it. The narrower question
-// this cannot answer — did the engine serve one session's copy of a block
-// that is byte-identical to another's — has no observable answer and no
-// defect behind it: serving identical content from a shared prefix entry is
-// what prefix caching is.
-//
-// Scoped per request rather than per session, it also catches a marker
-// surfacing in a response whose own prompt had not reached that turn yet,
-// which a per-session test cannot see at all.
-//
-// A UUID-shaped string no live session holds is ignored rather than flagged:
-// it is either a hallucination or a marker whose sessions have all finished,
-// and the registry is explicit that its window is the live set.
-//
-// Returns "uuid(series=N)" entries — with ",shared" when more than one live
-// session holds the marker — one per distinct leak, in first-appearance
-// order, so a given response always yields the same list.
-func findLeakedUUIDs(resp, thinking string, own map[string]bool, reg *uuidRegistry) []string {
-	if reg == nil {
-		return nil
-	}
-	combined := resp
-	if thinking != "" {
-		combined = resp + "\n" + thinking
-	}
-	var leaked []string
-	seen := map[string]bool{}
-	for _, u := range uuidRe.FindAllString(combined, -1) {
-		if seen[u] || own[u] {
-			continue
-		}
-		seen[u] = true
-		e := reg.lookup(u)
-		if e == nil {
-			continue
-		}
-		if e.n.Load() > 1 {
-			leaked = append(leaked, fmt.Sprintf("%s(series=%d,shared)", u, e.holder.Series))
-		} else {
-			leaked = append(leaked, fmt.Sprintf("%s(series=%d)", u, e.holder.Series))
-		}
-	}
-	return leaked
-}
 
 // injectUUIDMarker appends one visible marker per uuid to turnValue. Unlike
 // the cache-coherency eval's <ignore>...</ignore> filler, the model MUST see

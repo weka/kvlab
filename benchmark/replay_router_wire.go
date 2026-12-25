@@ -9,15 +9,10 @@ package benchmark
 // cache_control flags, and a hash per block — that we can rebuild an HTTP
 // body whose shape and size match the original wire form.
 //
-// Determinism: every synthesized block is keyed by its original hash, so
-// two requests that referenced the same block (same hash) emit byte-
-// identical bytes for it. That preserves the server's prefix-cache hit
-// pattern as the original capture experienced it.
-//
-// Content source: bytes are drawn from the embedded docs corpus, sliced
-// at an offset derived from the hash. For sizes larger than the corpus
-// we wrap around. Tools are synthesized as N valid tool definitions
-// proportioned to fill the original tools.bytes total.
+// The text itself is built in replay_graph.go; this file has the pieces both wire
+// formats need: which messages go where, how large each block is, and the tool
+// definitions. synthText, corpus text keyed by a block's hash, serves the other
+// commands that regenerate a capture.
 
 import (
 	"crypto/sha256"
@@ -25,177 +20,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/weka/kvlab/llm"
 )
-
-// verboseOutputInstruction is appended as a system block/message in every
-// replay mode. Retargeting max_tokens upward (e.g. via --replay-output-ratio)
-// is a no-op unless the model is actually nudged to keep generating instead
-// of stopping at its natural response length, so this instruction is injected
-// to make the cap load-bearing.
-const verboseOutputInstruction = "Provide a thorough, detailed response and keep elaborating rather than stopping early."
-
-// replayLengthAsk names the CURRENT request's output budget to the model, in
-// words. The generic keep-elaborating instruction holds ~50% conformity on
-// large budgets and stronger generic wording measured WORSE — a model has no
-// way to know how much elaboration is wanted, so it guesses. The budget is
-// known per request, and the only cache-safe place for per-request text is
-// the tail, after the shared history: a varying instruction in the system
-// slot would fork every request's prefix at the top and destroy the replay's
-// sharing structure.
-//
-// The ask names TWICE the captured length (1 token ~ 0.75 English words, so
-// words = 1.5 x tokens ~ 2x the true size). Overshooting is free — the server
-// clamps at max_tokens — and the model delivers a consistent fraction of
-// whatever figure it is given. The curve measured at 300 requests: asking the
-// exact length yields 84.8% conformity, twice yields 90.5%, four times drops
-// to 72.6% — a number too far past plausible gets discounted the same way
-// "write infinitely" does. Two is the peak, hard-coded rather than exposed:
-// it compensates for how models discount length asks, which is not a property
-// an operator tunes per run.
-//
-// Below ~16 tokens no ask is made: "write about 6 words" reads as a trick,
-// and tiny budgets conform by clamping anyway.
-func replayLengthAsk(maxTokens int) string {
-	if maxTokens < 16 {
-		return ""
-	}
-	words := maxTokens * 3 / 2
-	return fmt.Sprintf("\n\nWrite a response of at least %d words. Keep elaborating with relevant"+
-		" detail until you reach that length — do not stop short of it.", words)
-}
-
-// buildAnthropicMessagesBody reconstructs the body of a POST /v1/messages
-// request that matches the original capture's shape and size as closely
-// as possible. Returns the marshaled JSON bytes and the canonical text
-// string (all synthesized content concatenated in generation order) for
-// feeding into the content-level cache estimator.
-//
-// inj carries the UUID cache-coherency injection (--verify,
-// router path — see replay_router_uuid.go); nil means "no injection",
-// leaving the body byte-for-byte identical to before this feature existed.
-func buildAnthropicMessagesBody(req RouterReplayRequest, docs string, modelName string, runID string, outputRatio float64, minOutputTokens int, forceVolume bool, sz replaySizing, inj *uuidInjection) ([]byte, string, error) {
-	var stampByHash map[string]turnStamp
-	if inj != nil {
-		stampByHash = inj.StampByHash
-	}
-	body := map[string]interface{}{
-		"model":      modelName,
-		"max_tokens": pickMaxTokens(req, outputRatio, minOutputTokens),
-		"stream":     req.Stream,
-	}
-	if req.Temperature != nil {
-		body["temperature"] = *req.Temperature
-	}
-	if req.TopP != nil {
-		body["top_p"] = *req.TopP
-	}
-	if req.TopK != nil {
-		body["top_k"] = *req.TopK
-	}
-	if len(req.Thinking) > 0 {
-		body["thinking"] = json.RawMessage(req.Thinking)
-	}
-
-	var systemArr []map[string]interface{}
-	if len(req.SystemBlocks) > 0 {
-		systemArr = buildSystem(effectiveSystemBlocks(req.SystemBlocks), docs, sz)
-	}
-	if runID != "" {
-		stamp := map[string]interface{}{
-			"type": "text",
-			"text": fmt.Sprintf("<ignore>RUN_GUID: %s</ignore>", runID),
-		}
-		systemArr = append([]map[string]interface{}{stamp}, systemArr...)
-	}
-
-	// Both modes carry the instruction — see the openai path's comment.
-	systemArr = append(systemArr, map[string]interface{}{
-		"type": "text",
-		"text": verboseOutputInstruction,
-	})
-	hoisted, convMsgs := splitHoistedSystem(req)
-	hoistedText := make([]string, len(hoisted))
-	for i, m := range hoisted {
-		hoistedText[i] = hoistedSystemText(m, docs, sz)
-		systemArr = append(systemArr, map[string]interface{}{
-			"type": "text",
-			"text": hoistedText[i],
-		})
-	}
-	if len(systemArr) > 0 {
-		body["system"] = systemArr
-	}
-	if req.Tools != nil && req.Tools.Count > 0 {
-		body["tools"] = prependRunStampTool(buildTools(req.Tools, docs, sz), runID)
-	}
-	var msgs []map[string]interface{}
-	if len(convMsgs) > 0 {
-		msgs = buildMessages(convMsgs, docs, sz, stampByHash)
-	}
-	tail := ""
-	if inj != nil {
-		tail = replayReciteWindowInstruction(inj.ReciteLabels)
-	}
-	tail += replayLengthAsk(pickMaxTokens(req, outputRatio, minOutputTokens))
-	if tail != "" {
-		msgs = appendTailMessageAnthropic(msgs, tail)
-	}
-	if len(msgs) > 0 {
-		body["messages"] = msgs
-	}
-
-	// Collect canonical text for the cache estimator. Uses the SAME
-	// buildMessageContent(m, docs, stampByHash) call as buildMessages above
-	// so the cache-estimate canonical matches the wire body exactly
-	// (including any inline turn-stamp markers).
-	var canonical strings.Builder
-	if runID != "" {
-		canonical.WriteString(fmt.Sprintf("<ignore>RUN_GUID: %s</ignore>", runID))
-	}
-	for _, b := range effectiveSystemBlocks(req.SystemBlocks) {
-		canonical.WriteString(synthText(b.Hash, sz.systemBytes(b), docs))
-	}
-	// Hoisted system messages ride in the system array, ahead of the tools.
-	for _, t := range hoistedText {
-		canonical.WriteString(t)
-	}
-	if req.Tools != nil && req.Tools.Count > 0 {
-		for _, d := range toolDescriptions(req.Tools, docs, sz) {
-			canonical.WriteString(d)
-		}
-	}
-	for _, m := range convMsgs {
-		blocks := buildMessageContent(m, docs, sz, stampByHash)
-		for _, blk := range blocks {
-			if t, ok := blk["text"]; ok {
-				canonical.WriteString(fmt.Sprintf("%v", t))
-			}
-			if t, ok := blk["content"]; ok {
-				canonical.WriteString(fmt.Sprintf("%v", t))
-			}
-			if t, ok := blk["thinking"]; ok {
-				canonical.WriteString(fmt.Sprintf("%v", t))
-			}
-			if t, ok := blk["input"]; ok {
-				if mm, ok2 := t.(map[string]interface{}); ok2 {
-					if p, ok3 := mm["_padding"]; ok3 {
-						canonical.WriteString(fmt.Sprintf("%v", p))
-					}
-				}
-			}
-		}
-	}
-	if inj != nil {
-		canonical.WriteString(replayReciteWindowInstruction(inj.ReciteLabels))
-	}
-
-	bodyBytes, err := json.Marshal(body)
-	return bodyBytes, canonical.String(), err
-}
 
 // isSystemRole reports whether a captured message role is an instruction
 // role: "system", or OpenAI's "developer" (the same thing under its newer
@@ -211,9 +39,8 @@ func isSystemRole(role string) bool {
 //
 // Captures place a system message wherever the client sent it, so a per-turn
 // reminder lands after tool-use turns; chat templates that accept a system
-// message only at the start reject such a request. Both body builders put the
-// hoisted messages straight after the request's own system blocks and the
-// output instruction: OpenAI as one system message each (consecutive with
+// message only at the start reject such a request. The hoisted messages go
+// straight after the request's own system blocks: OpenAI as one system message each (consecutive with
 // the leading system run), Anthropic as one text block each in the system
 // array. Each hoisted message keeps its own entry rather than being joined
 // into one, so its synthesized bytes are the same as when it is sent in place.
@@ -294,21 +121,6 @@ func splitHoistedSystem(req RouterReplayRequest) (hoisted, conv []RouterReplayMe
 	return req.Messages[:n], req.Messages[n:]
 }
 
-// hoistedSystemText flattens a hoisted system message to the one string the
-// Anthropic system array carries for it, joining its blocks with a newline as
-// the OpenAI builder does for a system-role message.
-func hoistedSystemText(m RouterReplayMessage, docs string, sz replaySizing) string {
-	var parts []string
-	for _, blk := range buildMessageContent(m, docs, sz, nil) {
-		for _, k := range []string{"text", "content", "thinking"} {
-			if t, ok := blk[k]; ok {
-				parts = append(parts, fmt.Sprintf("%v", t))
-			}
-		}
-	}
-	return strings.Join(parts, "\n")
-}
-
 // pickMaxTokens picks the per-request max_tokens cap. When outputRatio > 0
 // (--replay-output-ratio) the cap is retargeted to outputRatio * InputTokens
 // (the FULL prompt), so the target output:input ratio is defined against the
@@ -330,7 +142,7 @@ func hoistedSystemText(m RouterReplayMessage, docs string, sz replaySizing) stri
 // of 19 tokens on the 5k-session set. That is survivable for a model that
 // answers immediately and fatal for one that reasons first: it spends the whole
 // budget thinking, gets cut off at finish_reason=length, and is scored as having
-// failed to recite. The floor gives every request room to finish reasoning AND
+// failed to answer. The floor gives every request room to finish reasoning AND
 // answer, so the score measures recall rather than output budget.
 func pickMaxTokens(req RouterReplayRequest, outputRatio float64, minOutputTokens int) int {
 	n := pickMaxTokensRaw(req, outputRatio)
@@ -370,25 +182,6 @@ func effectiveSystemBlocks(blocks []RouterReplaySystemBlock) []RouterReplaySyste
 		return blocks[1:]
 	}
 	return blocks
-}
-
-// buildSystem rebuilds the system array as a list of text blocks sized to
-// match each original system block's bytes (or, with sz.CharsPerToken > 0, its
-// captured token count). cache_control is preserved when present so the
-// server caches at the same boundaries.
-func buildSystem(blocks []RouterReplaySystemBlock, docs string, sz replaySizing) []map[string]interface{} {
-	out := make([]map[string]interface{}, 0, len(blocks))
-	for _, b := range blocks {
-		entry := map[string]interface{}{
-			"type": "text",
-			"text": synthText(b.Hash, sz.systemBytes(b), docs),
-		}
-		if b.CacheControl != "" {
-			entry["cache_control"] = map[string]string{"type": b.CacheControl}
-		}
-		out = append(out, entry)
-	}
-	return out
 }
 
 // runStampToolName / runStampToolDescription are the marker tool that carries
@@ -444,22 +237,6 @@ func prependRunStampToolOpenAI(tools []map[string]interface{}, runID string) []m
 	return append([]map[string]interface{}{marker}, tools...)
 }
 
-// buildTools rebuilds an Anthropic tools array of Count entries that
-// canonically marshals to the original Bytes (or, with sz.CharsPerToken > 0, is
-// sized off the captured Tokens instead). Each tool has a stable name derived
-// from the tools.hash + its index, and a description padded with docs to
-// round out the total size.
-func buildTools(spec *RouterReplayToolsSpec, docs string, sz replaySizing) []map[string]interface{} {
-	descs := toolDescriptions(spec, docs, sz)
-	tools := make([]map[string]interface{}, len(descs))
-	for i, d := range descs {
-		t := toolSkeleton(spec, i)
-		t["description"] = d
-		tools[i] = t
-	}
-	return tools
-}
-
 // toolSkeleton is tool i of spec in the Anthropic shape with an empty
 // description: the structure every synthesized tool carries.
 func toolSkeleton(spec *RouterReplayToolsSpec, i int) map[string]interface{} {
@@ -473,61 +250,23 @@ func toolSkeleton(spec *RouterReplayToolsSpec, i int) map[string]interface{} {
 	}
 }
 
-// toolDescriptions synthesizes the description of each of spec's Count
-// tools. The capture's tools bytes are the canonical JSON of the whole tools
-// array, so the descriptions split what is left of it after the array of
-// skeletons (toolSkeleton, brackets and commas) evenly: the synthesized array
-// in the Anthropic shape is as long as the captured one. The original
-// tools' schemas are prompt content too; here they ride in the
-// descriptions. Both wire formats send these same descriptions, so the
-// content a server tokenizes does not depend on the format.
-func toolDescriptions(spec *RouterReplayToolsSpec, docs string, sz replaySizing) []string {
+// toolShares is the size of each tool's description (see toolDescriptions).
+func toolShares(spec *RouterReplayToolsSpec, sz replaySizing) []int {
 	n := spec.Count
 	if n <= 0 {
 		n = 1
 	}
 	skeleton := 2 + (n - 1) // [ ] and the commas
+	// Skeletons differ only in the number in the name, three digits or more.
+	b, _ := json.Marshal(toolSkeleton(spec, 0))
 	for i := 0; i < n; i++ {
-		b, _ := json.Marshal(toolSkeleton(spec, i))
-		skeleton += len(b)
+		skeleton += len(b) + max(0, len(strconv.Itoa(i))-3)
 	}
 	shares := evenShares(sz.budget(spec.Bytes, spec.Tokens)-skeleton, n)
-	out := make([]string, n)
-	for i := range out {
-		out[i] = synthText(fmt.Sprintf("%s:tool:%d", spec.Hash, i), sz.scaled(shares[i]), docs)
+	for i := range shares {
+		shares[i] = sz.scaled(shares[i])
 	}
-	return out
-}
-
-// buildMessages rebuilds the messages array — preserving role and block
-// shape of each message. Every block's content is sized to an even share of
-// the message's captured Bytes (see buildMessageContent). For tool_use and
-// tool_result blocks
-// we preserve the original ids verbatim so the conversation maintains a
-// valid reference graph that matches what the original capture sent.
-// stampByHash is inj.StampByHash (nil when --verify is off) —
-// threaded down to buildMessageContent, which appends each qualifying
-// turn's inline UUID marker to its own synthesized content.
-func buildMessages(msgs []RouterReplayMessage, docs string, sz replaySizing, stampByHash map[string]turnStamp) []map[string]interface{} {
-	out := make([]map[string]interface{}, 0, len(msgs))
-	for _, m := range msgs {
-		content := buildMessageContent(m, docs, sz, stampByHash)
-		entry := map[string]interface{}{
-			"role":    roleOrUser(m.Role),
-			"content": content,
-		}
-		// Anthropic's cache_control sits on individual content blocks, not
-		// on the message — but the redacted form aggregated message-level
-		// cache_control. Apply it to the last content block of this
-		// message (which is the canonical anchor point in the original).
-		if m.CacheControl != "" && len(content) > 0 {
-			last := content[len(content)-1]
-			last["cache_control"] = map[string]string{"type": m.CacheControl}
-			content[len(content)-1] = last
-		}
-		out = append(out, entry)
-	}
-	return out
+	return shares
 }
 
 func roleOrUser(role string) string {
@@ -535,125 +274,6 @@ func roleOrUser(role string) string {
 		return role
 	}
 	return "user"
-}
-
-// appendTailMessageAnthropic appends text (the windowed recite ask — see
-// replayReciteWindowInstruction) to the end of an Anthropic messages array,
-// preserving strict user/
-// assistant role alternation (Anthropic rejects consecutive same-role
-// messages, and "system" is not a valid role inside `messages` at all):
-//   - if the array is empty, or the last message is role "assistant", a
-//     NEW role="user" message carrying the text is appended (valid
-//     alternation; a fresh assistant turn should never have text
-//     injected into it after the fact).
-//   - if the last message is role "user" (the common case — router-replay
-//     requests carry history up to, but not including, the response being
-//     generated), the text is appended as an additional content block on
-//     THAT message instead of a new one.
-func appendTailMessageAnthropic(msgs []map[string]interface{}, text string) []map[string]interface{} {
-	if text == "" {
-		return msgs
-	}
-	newUserMsg := map[string]interface{}{
-		"role":    "user",
-		"content": []map[string]interface{}{{"type": "text", "text": text}},
-	}
-	if len(msgs) == 0 {
-		return append(msgs, newUserMsg)
-	}
-	last := msgs[len(msgs)-1]
-	if last["role"] != "user" {
-		return append(msgs, newUserMsg)
-	}
-	content, _ := last["content"].([]map[string]interface{})
-	content = append(content, map[string]interface{}{"type": "text", "text": text})
-	last["content"] = content
-	msgs[len(msgs)-1] = last
-	return msgs
-}
-
-// buildMessageContent materializes per-block content for one message.
-// block_types lists the kinds in order; we use tool_use_ids and
-// tool_result_ids to populate ids on the matching blocks (in order of
-// appearance in block_types).
-//
-// Sizing: the capture records one byte count per message — the canonical
-// JSON of the whole message, role and content array included — and nothing
-// per block. The message is first built as its skeleton (every block with
-// empty content, ids and names in place), and the captured bytes minus the
-// skeleton's canonical JSON size are split over EVERY block: text,
-// tool_result content, thinking, tool_use input (a "_padding" string inside
-// the input object), image and any other kind, in proportion to its type's
-// weight (blockWeight). So the synthesized message, marshaled in the
-// capture's (Anthropic) shape, is as long as the captured one, and its
-// content bytes are the capture's less only the JSON structure both carry.
-//
-// A thinking block's share is mostly its signature, as in the capture: the
-// thinking text gets thinkingTextPermille of it and a synthesized
-// "signature" the rest. A server does not tokenize a signature, so the
-// prompt carries the thinking text the original did, not its signature's
-// bytes as text.
-//
-// Images become text blocks of their share, never image data: the capture
-// sized an image by its base64 payload, which is what the share reproduces
-// in bytes, though a real image tokenizes far below its payload.
-//
-// Content seed and size come from m.contentSource(): the message's own hash
-// and captured size, or, for a message that repeats an earlier one but for
-// its cache_control marker, that earlier message's (carryContentSeeds), so
-// both are sent with the same content bytes.
-//
-// stampByHash is inj.StampByHash (nil when --verify is off, or
-// when this message isn't a qualifying turn). When m's content seed is a key
-// in stampByHash, the labeled marker "\n\n[turn-N id: <uuid>]" is appended to
-// the LAST "text"-type block's synthesized content, at a position wholly
-// determined by that seed (the one synthText keys on) — so two
-// requests carrying the same turn emit byte-identical content for it,
-// preserving the within-session cache-hit property. Only count==1
-// (genuinely per-session) messages are ever present in stampByHash — see
-// isQualifyingUserTurn — so a cross-session-shared message is never
-// perturbed.
-func buildMessageContent(m RouterReplayMessage, docs string, sz replaySizing, stampByHash map[string]turnStamp) []map[string]interface{} {
-	out := messageSkeleton(m)
-	weights := make([]int, len(out))
-	for i, t := range m.BlockTypes {
-		weights[i] = blockWeight(t)
-	}
-	src := m.contentSource()
-	sized := m
-	sized.Bytes, sized.Tokens, sized.CacheControl = src.Bytes, src.Tokens, src.CacheControl
-	shares := weightedShares(sz.budget(sized.Bytes, sized.Tokens)-messageSkeletonBytes(sized, out), weights)
-	for i, blk := range out {
-		blockSeed := fmt.Sprintf("%s:block:%d", src.Seed, i)
-		// sz.scaled applies a calibrated content scale to what the server
-		// tokenizes; a signature is not tokenized and keeps its share.
-		switch m.BlockTypes[i] {
-		case "text":
-			blk["text"] = synthText(blockSeed, sz.scaled(shares[i]), docs)
-		case "tool_use":
-			blk["input"] = map[string]interface{}{"_padding": synthText(blockSeed+":input", sz.scaled(shares[i]), docs)}
-		case "tool_result":
-			blk["content"] = synthText(blockSeed+":result", sz.scaled(shares[i]), docs)
-		case "thinking":
-			text := shares[i] * thinkingTextPermille / 1000
-			blk["thinking"] = synthText(blockSeed+":thinking", sz.scaled(text), docs)
-			blk["signature"] = synthText(blockSeed+":signature", shares[i]-text, docs)
-		case "image":
-			blk["text"] = synthText(blockSeed+":image", sz.scaled(shares[i]), docs)
-		default:
-			blk["text"] = synthText(blockSeed+":fallback", sz.scaled(shares[i]), docs)
-		}
-	}
-	if stamp, ok := stampByHash[src.Seed]; ok {
-		marker := "\n\n[" + stamp.Label + " id: " + stamp.UUID + "]"
-		for i := len(out) - 1; i >= 0; i-- {
-			if out[i]["type"] == "text" {
-				out[i]["text"] = fmt.Sprintf("%v", out[i]["text"]) + marker
-				break
-			}
-		}
-	}
-	return out
 }
 
 // messageSkeleton is m's content array with every content string empty: the
@@ -697,32 +317,6 @@ func messageSkeleton(m RouterReplayMessage) []map[string]interface{} {
 		}
 	}
 	return out
-}
-
-// messageSkeletonBytes is the canonical JSON size of m with skeleton as its
-// content: the capture's own measure (json.Marshal of the message object),
-// so captured bytes minus this is exactly the content the capture's size
-// leaves room for. cache_control counts because buildMessages puts it on the
-// last block, as the capture's message carried it. The role is the captured
-// one, with "developer" measured as "system" so --replay-system-first (which
-// renames it) does not change a message's content.
-func messageSkeletonBytes(m RouterReplayMessage, skeleton []map[string]interface{}) int {
-	content := make([]map[string]interface{}, len(skeleton))
-	copy(content, skeleton)
-	if m.CacheControl != "" && len(content) > 0 {
-		last := make(map[string]interface{}, len(content[len(content)-1])+1)
-		for k, v := range content[len(content)-1] {
-			last[k] = v
-		}
-		last["cache_control"] = map[string]string{"type": m.CacheControl}
-		content[len(content)-1] = last
-	}
-	role := m.Role
-	if isSystemRole(role) {
-		role = "system"
-	}
-	b, _ := json.Marshal(map[string]interface{}{"role": role, "content": content})
-	return len(b)
 }
 
 // blockWeight is a block type's relative share of its message's content
@@ -888,6 +482,7 @@ func cutRunes(s string, n int) string {
 type replaySizing struct {
 	CharsPerToken float64
 	Scale         float64
+	IDTokens      float64 // output tokens per id of an answer, 0 = not measured
 }
 
 // budget is a part's size before scaling: captured bytes, or captured tokens
@@ -941,11 +536,8 @@ func shortHashHex(seed string) string {
 	return fmt.Sprintf("%x", h[:4])
 }
 
-// buildOpenAITools rebuilds the tools array in the OpenAI
-// {"type":"function","function":{...}} wrapper shape, with the same names
-// and descriptions as buildTools (see toolDescriptions).
-func buildOpenAITools(spec *RouterReplayToolsSpec, docs string, sz replaySizing) []map[string]interface{} {
-	descs := toolDescriptions(spec, docs, sz)
+// openAITools wraps one description per tool in the OpenAI shape.
+func openAITools(spec *RouterReplayToolsSpec, descs []string) []map[string]interface{} {
 	tools := make([]map[string]interface{}, 0, len(descs))
 	for i, d := range descs {
 		tools = append(tools, map[string]interface{}{
@@ -964,310 +556,3 @@ func buildOpenAITools(spec *RouterReplayToolsSpec, docs string, sz replaySizing)
 }
 
 // ---- OpenAI /v1/chat/completions body builder ----
-
-// buildOpenAIChatCompletionsBody translates a router-replay request
-// (originally captured in Anthropic /v1/messages format) into an
-// OpenAI-compatible /v1/chat/completions body. The same deterministic synth
-// content is used, so prefix-cache patterns are preserved. Returns the
-// marshaled JSON bytes and a canonical text string for the cache estimator.
-//
-// Key translations:
-//   - System blocks become "system"-role messages prepended to the messages
-//     array. Anthropic's bare-string system is not supported in the replay
-//     path (the capture always uses content-block arrays).
-//   - Per-block content arrays are collapsed into plain strings where the
-//     message only has text blocks (the common case). Multi-block messages
-//     (text + tool_use, or text + tool_result) are downgraded to text-only
-//     with a warning because OpenAI's tool-use wire format is structurally
-//     different (tool_calls delta vs content blocks with ids). Tool-use
-//     translation is deferred to a follow-up.
-//   - Anthropic-specific fields (top_k, thinking) are dropped.
-//   - Stream options with include_usage are set so we get token counts in
-//     the final SSE chunk.
-//
-// inj carries the UUID cache-coherency injection (--verify,
-// router path — see replay_router_uuid.go); nil means "no injection".
-// reasoningEffort and thinking come from the model spec's reasoning_effort=/
-// thinking= parameters (llm.DynamicModelConfig — see replayPoster's fields of
-// the same name).
-//
-// reasoningEffort is resolved by llm.ResolveReasoningEffort — the same
-// three-state contract the generic OpenAI Chat client (llm/openai.go) uses,
-// so replay and non-replay traffic default identically: unset sends "none"
-// explicitly (some servers default a high effort otherwise — vLLM 0.28
-// defaults DeepSeek-V4 to "high", which injects a large reasoning
-// instruction that skews replay content and timing); "omit" drops the key
-// from the body entirely, for reproducing a run captured before this field
-// was ever sent; any other value (low/medium/high/max/...) is forwarded
-// verbatim.
-//
-// thinking is a plain passthrough with no default, mirroring how the
-// non-replay OpenAI client (llm/openai.go) forwards it: added to the body
-// only when non-empty.
-//
-// sglang requests cached-token reporting per-request via
-// return_cached_tokens_details. That is necessary but not sufficient: the
-// server must ALSO be launched with --enable-cache-report
-// (sglang/srt/entrypoints/openai/serving_chat.py checks both the request
-// field and tokenizer_manager.server_args.enable_cache_report) — the same
-// two-sided requirement as vLLM's --enable-prompt-tokens-details flag.
-// Without either half, usage.prompt_tokens_details is simply absent from
-// every SGLang response, and cache hit rate always reads as 0 — see
-// cacheWarningMessage in auto.go, which surfaces this in the run summary.
-func buildOpenAIChatCompletionsBody(req RouterReplayRequest, docs string, modelName string, runID string, outputRatio float64, minOutputTokens int, forceVolume bool, sz replaySizing, inj *uuidInjection, reasoningEffort string, thinking string, sglang bool) ([]byte, string, error) {
-	var stampByHash map[string]turnStamp
-	if inj != nil {
-		stampByHash = inj.StampByHash
-	}
-	body := map[string]interface{}{
-		"model":      modelName,
-		"max_tokens": pickMaxTokens(req, outputRatio, minOutputTokens),
-		"stream":     req.Stream,
-	}
-	if sglang {
-		body["return_cached_tokens_details"] = true
-	}
-	if req.Temperature != nil {
-		body["temperature"] = *req.Temperature
-	}
-	if req.TopP != nil {
-		body["top_p"] = *req.TopP
-	}
-	if req.Stream {
-		so := map[string]interface{}{"include_usage": true}
-		if !sglang && openAIContinuousUsage.Load() {
-			// Per-chunk usage gives the decode-rate gate exact streamed token
-			// counts (a delta can carry several tokens under spec decode).
-			so["continuous_usage_stats"] = true
-		}
-		body["stream_options"] = so
-	}
-	if value, ok := llm.ResolveReasoningEffort(llm.ReasoningEffort(reasoningEffort)); ok {
-		body["reasoning_effort"] = value
-	}
-	if thinking != "" {
-		body["thinking"] = thinking
-	}
-
-	// Build messages array: system blocks first, then user/assistant messages.
-	messages := make([]map[string]interface{}, 0)
-
-	// System blocks become system-role messages at the front of the array.
-	if len(req.SystemBlocks) > 0 {
-		sysBlocks := buildSystem(effectiveSystemBlocks(req.SystemBlocks), docs, sz)
-		for _, b := range sysBlocks {
-			text := ""
-			if t, ok := b["text"]; ok {
-				text = fmt.Sprintf("%v", t)
-			}
-			messages = append(messages, map[string]interface{}{
-				"role":    "system",
-				"content": text,
-			})
-		}
-	}
-	if runID != "" {
-		stamp := map[string]interface{}{
-			"role":    "system",
-			"content": fmt.Sprintf("<ignore>RUN_GUID: %s</ignore>", runID),
-		}
-		messages = append([]map[string]interface{}{stamp}, messages...)
-	}
-
-	// The keep-generating instruction rides in both modes, so forced and
-	// unforced runs send byte-identical prompts and differ only by
-	// ignore_eos — the clean A/B for whether prompting alone can hold output
-	// at the captured budget.
-	messages = append(messages, map[string]interface{}{
-		"role":    "system",
-		"content": verboseOutputInstruction,
-	})
-	if forceVolume {
-		// --force-output-volume: vLLM ignores the stop token, so the
-		// (possibly retargeted) budget is filled deterministically — 100%
-		// conformity, at the cost of padding every response past its natural
-		// end with degenerate output. The default leaves the prompt in
-		// charge: ~90% conformity, genuine text throughout.
-		body["ignore_eos"] = true
-	}
-
-	// Convert conversation messages. For text-only messages we produce a
-	// plain-string content field (which OpenAI and most OpenAI-compatible
-	// servers handle). Mixed-block messages (tool_use, tool_result, thinking)
-	// are flattened to text: we extract the synthesized text content from
-	// each block and join them with newlines, and log a one-time warning so
-	// the operator knows tool fidelity is lost.
-	if len(req.Messages) > 0 {
-		openaiMsgs := buildOpenAIMessages(req.Messages, docs, sz, stampByHash)
-		messages = append(messages, openaiMsgs...)
-	}
-
-	tailAsk := ""
-	if inj != nil {
-		tailAsk = replayReciteWindowInstruction(inj.ReciteLabels)
-	}
-	tailAsk += replayLengthAsk(pickMaxTokens(req, outputRatio, minOutputTokens))
-	if tailAsk != "" {
-		messages = appendTailMessageOpenAI(messages, tailAsk)
-	}
-
-	body["messages"] = messages
-	if req.Tools != nil && req.Tools.Count > 0 {
-		body["tools"] = prependRunStampToolOpenAI(buildOpenAITools(req.Tools, docs, sz), runID)
-	}
-
-	// Collect canonical text for the cache estimator (system blocks +
-	// messages). Uses the SAME buildMessageContent(m, docs, stampByHash)
-	// call as buildOpenAIMessages above so the cache-estimate canonical
-	// matches the wire body exactly (including any inline turn-stamp
-	// markers).
-	var canonical strings.Builder
-	if runID != "" {
-		canonical.WriteString(fmt.Sprintf("<ignore>RUN_GUID: %s</ignore>", runID))
-	}
-	for _, b := range effectiveSystemBlocks(req.SystemBlocks) {
-		canonical.WriteString(synthText(b.Hash, sz.systemBytes(b), docs))
-	}
-	for _, m := range req.Messages {
-		blocks := buildMessageContent(m, docs, sz, stampByHash)
-		for _, blk := range blocks {
-			if t, ok := blk["text"]; ok {
-				canonical.WriteString(fmt.Sprintf("%v", t))
-			}
-			if t, ok := blk["content"]; ok {
-				canonical.WriteString(fmt.Sprintf("%v", t))
-			}
-			if t, ok := blk["thinking"]; ok {
-				canonical.WriteString(fmt.Sprintf("%v", t))
-			}
-		}
-	}
-	if inj != nil {
-		canonical.WriteString(replayReciteWindowInstruction(inj.ReciteLabels))
-	}
-
-	bodyBytes, err := json.Marshal(body)
-	return bodyBytes, canonical.String(), err
-}
-
-// appendTailMessageOpenAI appends text (the windowed recite ask — see
-// replayReciteWindowInstruction) to the end of an OpenAI messages array.
-// Unlike Anthropic, OpenAI has no
-// strict role-alternation requirement, but we still fold the text into the
-// last message's content when that message is one the model would read as
-// its own turn's input (user/system/tool) rather than always creating a
-// new message — keeping the shape close to a real client's behavior. If
-// the last message is "assistant" (or there are no messages at all), a new
-// role="user" message carrying the text is appended instead.
-func appendTailMessageOpenAI(msgs []map[string]interface{}, text string) []map[string]interface{} {
-	if text == "" {
-		return msgs
-	}
-	newUserMsg := map[string]interface{}{"role": "user", "content": text}
-	if len(msgs) == 0 {
-		return append(msgs, newUserMsg)
-	}
-	last := msgs[len(msgs)-1]
-	role, _ := last["role"].(string)
-	if role == "assistant" {
-		return append(msgs, newUserMsg)
-	}
-	existing, _ := last["content"].(string)
-	if existing != "" {
-		last["content"] = existing + "\n\n" + text
-	} else {
-		last["content"] = text
-	}
-	msgs[len(msgs)-1] = last
-	return msgs
-}
-
-// buildOpenAIMessages converts router-replay messages into OpenAI chat
-// messages. tool_use blocks become tool_calls on the assistant message;
-// tool_result blocks become separate role="tool" messages. Orphaned
-// tool_result blocks (no matching prior tool_call) are folded into user text.
-// stampByHash is threaded through to buildMessageContent (see its doc).
-func buildOpenAIMessages(msgs []RouterReplayMessage, docs string, sz replaySizing, stampByHash map[string]turnStamp) []map[string]interface{} {
-	out := make([]map[string]interface{}, 0, len(msgs))
-	seenToolCallIDs := map[string]bool{}
-
-	for _, m := range msgs {
-		blocks := buildMessageContent(m, docs, sz, stampByHash)
-		role := roleOrUser(m.Role)
-
-		if role == "assistant" {
-			var textParts []string
-			var toolCalls []map[string]interface{}
-			for _, blk := range blocks {
-				switch blk["type"] {
-				case "tool_use":
-					id := fmt.Sprintf("%v", blk["id"])
-					name := fmt.Sprintf("%v", blk["name"])
-					argBytes, _ := json.Marshal(blk["input"])
-					toolCalls = append(toolCalls, map[string]interface{}{
-						"id":   id,
-						"type": "function",
-						"function": map[string]interface{}{
-							"name":      name,
-							"arguments": string(argBytes),
-						},
-					})
-					seenToolCallIDs[id] = true
-				case "text":
-					textParts = append(textParts, fmt.Sprintf("%v", blk["text"]))
-				case "thinking":
-					textParts = append(textParts, fmt.Sprintf("%v", blk["thinking"]))
-				default:
-					if t, ok := blk["text"]; ok {
-						textParts = append(textParts, fmt.Sprintf("%v", t))
-					}
-				}
-			}
-			msg := map[string]interface{}{
-				"role":    "assistant",
-				"content": strings.Join(textParts, "\n"),
-			}
-			if len(toolCalls) > 0 {
-				msg["tool_calls"] = toolCalls
-			}
-			out = append(out, msg)
-		} else {
-			var textParts []string
-			var toolMsgs []map[string]interface{}
-			for _, blk := range blocks {
-				switch blk["type"] {
-				case "tool_result":
-					id := fmt.Sprintf("%v", blk["tool_use_id"])
-					if id != "" && seenToolCallIDs[id] {
-						toolMsgs = append(toolMsgs, map[string]interface{}{
-							"role":         "tool",
-							"tool_call_id": id,
-							"content":      fmt.Sprintf("%v", blk["content"]),
-						})
-					} else {
-						// Orphan: fold content into user text to keep the request valid.
-						textParts = append(textParts, fmt.Sprintf("%v", blk["content"]))
-					}
-				case "text":
-					textParts = append(textParts, fmt.Sprintf("%v", blk["text"]))
-				case "thinking":
-					textParts = append(textParts, fmt.Sprintf("%v", blk["thinking"]))
-				default:
-					if t, ok := blk["text"]; ok {
-						textParts = append(textParts, fmt.Sprintf("%v", t))
-					}
-				}
-			}
-			// Emit valid tool messages first, then user text if any (or always
-			// when no tool messages were emitted).
-			out = append(out, toolMsgs...)
-			if len(textParts) > 0 || len(toolMsgs) == 0 {
-				out = append(out, map[string]interface{}{
-					"role":    role,
-					"content": strings.Join(textParts, "\n"),
-				})
-			}
-		}
-	}
-	return out
-}

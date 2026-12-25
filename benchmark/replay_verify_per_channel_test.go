@@ -6,71 +6,35 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// interleavedStreamPoster serves a stream whose first chunk carries BOTH
-// content (the first half of the recited UUID) and reasoning, so the merged
-// Response splits the UUID while ContentOnly keeps it intact.
-func runInterleavedRecite(t *testing.T) RequestMetrics {
-	t.Helper()
-	const stamp = "perchan-run"
-	su := buildSessionUUIDs(RouterReplaySession{
-		SessionID: "s",
-		Instances: []RouterReplayInstance{{
-			Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{userText("turn-a", 40)}}},
-		}},
-	}, stamp)
-	u := su.uuids[0]
-
+// A delta that carries both content and reasoning splits an id of the answer in
+// the merged Response. The answer is read from the content, where it is whole.
+func TestAnswerIsReadFromTheContentChannel(t *testing.T) {
+	req := RouterReplayRequest{Stream: true, OutputTokens: 100, Messages: []RouterReplayMessage{userText("turn-a", 4000)}}
+	answer := soloPrompt(req).answerText
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
-		chunk := func(content, reasoning string) {
-			d := map[string]any{"content": content}
-			if reasoning != "" {
-				d["reasoning"] = reasoning
-			}
-			b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": d}}})
+		chunk := func(delta map[string]string) {
+			b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": delta}}})
 			fmt.Fprintf(w, "data: %s\n\n", b)
 		}
-		chunk(u[:10], "hmm")
-		chunk(u[10:], "")
+		chunk(map[string]string{"content": answer[:50], "reasoning": "hmm"})
+		chunk(map[string]string{"content": answer[50:]})
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer ts.Close()
 
-	reg := newUUIDRegistry()
-	reg.Acquire(su.uuids, uuidHolder{Series: 1})
-	p := newContamTestPoster(t, ts.URL, reg, true)
-	st := &autoState{stream: newCompletionStream(200)}
-	req := RouterReplayRequest{
-		Stream: true, OutputTokens: 400,
-		Messages: []RouterReplayMessage{userText("turn-a", 40)},
+	p := newContamTestPoster(t, ts.URL, newGraphOwners(), true)
+	m := p.do(context.Background(), req, 3, "s", "i1", 1, &autoState{stream: newCompletionStream(200)})
+	if strings.Contains(m.Response, answer) || m.ContentOnly != answer {
+		t.Fatalf("fixture is not interleaved: response %q", m.Response)
 	}
-	m := p.do(context.Background(), req, strings.Repeat("docs ", 60), 3, "s", "i1", 1, st, su)
-	if strings.Contains(m.Response, u) {
-		t.Fatalf("fixture is not interleaved: merged Response %q contains the UUID", m.Response)
-	}
-	if !strings.Contains(m.ContentOnly, u) {
-		t.Fatalf("fixture broken: ContentOnly %q lacks the UUID", m.ContentOnly)
-	}
-	if len(m.UUIDFound) == 0 {
-		t.Fatal("no presence scoring happened")
-	}
-	return m
-}
-
-func TestPresenceRecoversInterleavedUUID(t *testing.T) {
-	m := runInterleavedRecite(t)
-	if !m.UUIDFound[0] {
-		t.Errorf("UUIDFound[0] = false; the UUID is intact in ContentOnly")
-	}
-	if m.UUIDRecoveredPerChannel != 1 {
-		t.Errorf("recovered = %d, want 1", m.UUIDRecoveredPerChannel)
-	}
-	if m.MissAbsent+m.MissSubstituted != 0 {
-		t.Errorf("recovered UUID still attributed as a miss: %+v", m)
+	if !m.ExactMatch || len(m.UUIDFound) == 0 || slices.Contains(m.UUIDFound, false) || m.MissAbsent+m.MissSubstituted != 0 {
+		t.Errorf("a correct answer scored exact=%v found=%v", m.ExactMatch, m.UUIDFound)
 	}
 }

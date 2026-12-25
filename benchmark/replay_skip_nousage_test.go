@@ -71,7 +71,7 @@ func TestReplaySkipsNoUsageAndKeepsTheNextTurnsTiming(t *testing.T) {
 			}}}}
 		st := newTestAutoState(4)
 		runRouterReplaySession(context.Background(), skipCfg(ts, send), st, nil, sess, 1,
-			endpointPicker{}, 30*time.Second, strings.Repeat("docs ", 100), newConcurrencyGate(4, false))
+			endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 		got := arrivals()
 		if send {
 			if _, ok := got["turn-b"]; !ok || st.skippedNoUsage.Load() != 0 {
@@ -112,7 +112,7 @@ func TestReplaySkippedSpawnParentReleasesItsChild(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		runRouterReplaySession(context.Background(), skipCfg(ts, false), st, nil, sess, 1,
-			endpointPicker{}, 30*time.Second, strings.Repeat("docs ", 100), newConcurrencyGate(4, false))
+			endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 		close(done)
 	}()
 	select {
@@ -219,7 +219,7 @@ func TestReplayNoUsageKeepMaxTokens(t *testing.T) {
 	cfg.ReplayNoUsageKeepMaxTokens = 64
 	st := newTestAutoState(4)
 	runRouterReplaySession(context.Background(), cfg, st, nil, sess, 1,
-		endpointPicker{}, 30*time.Second, strings.Repeat("docs ", 100), newConcurrencyGate(4, false))
+		endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 	mu.Lock()
 	defer mu.Unlock()
 	if len(bodies) != 1 || st.skippedNoUsage.Load() != 1 {

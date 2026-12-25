@@ -13,13 +13,9 @@ import (
 //
 // A run is separated from every other run by its RUN_GUID stamp, which is
 // prepended to every prompt so a new run is cold for its own prefixes whatever
-// the fleet served before. That stamp was drawn from crypto/rand and was the
-// only thing making runs distinct, while a separate --seed governed coherency
-// markers — so passing a seed reproduced the markers and nothing else, and two
-// runs at one seed were still different runs.
-//
-// The seed now produces the stamp, and the stamp produces everything derived
-// from it. One printed number reproduces a run exactly.
+// the fleet served before. The seed produces the stamp, and the stamp produces
+// everything derived from it, the ids in the prompts included. One printed number
+// reproduces a run exactly.
 //
 // The cost of that is real and belongs in the caller's face rather than in a
 // doc comment: two runs at the same seed emit IDENTICAL content, so the second
@@ -43,12 +39,9 @@ func resolveRunSeed(seed int64) (int64, error) {
 // runIDFromSeed derives the run stamp, deliberately NOT UUID-shaped.
 //
 // The stamp is prepended to every prompt as <ignore>RUN_GUID: ...</ignore>,
-// and --verify asks the model to repeat "the id" for a tagged turn. A
-// UUID-shaped stamp sitting above every marker is a plausible wrong answer to
-// that question — it is the first UUID in the context, and a model asked for
-// "the first id" has every reason to reach for it. A plain hex digest cannot
-// be confused with a marker, and cannot be matched by uuidRe either, so it can
-// never be picked up by the contamination scan.
+// above a tree of UUIDs the model is asked about. A UUID-shaped stamp would be a
+// plausible wrong answer. A plain hex digest cannot be confused with a node, and
+// uuidRe does not match it, so the contamination scan never picks it up.
 func runIDFromSeed(seed int64) string {
 	var s [8]byte
 	binary.LittleEndian.PutUint64(s[:], uint64(seed))
@@ -56,15 +49,17 @@ func runIDFromSeed(seed int64) string {
 	return "run" + hex.EncodeToString(sum[:12])
 }
 
-// formatUUID renders 16 bytes canonically, with the version and variant
-// nibbles set, so the result is a well-formed v4-shaped value rather than
-// arbitrary hex — and so uuidRe matches it on the way back out of a response.
-func formatUUID(b []byte) string {
-	out := make([]byte, 16)
-	copy(out, b)
-	out[6] = (out[6] & 0x0f) | 0x40
-	out[8] = (out[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", out[0:4], out[4:6], out[6:8], out[8:10], out[10:16])
+// appendUUID writes 16 bytes in the canonical hyphenated form. By hand, not with
+// fmt: a replay writes thousands of ids per request.
+func appendUUID(b []byte, raw [16]byte) []byte {
+	const digits = "0123456789abcdef"
+	for i, c := range raw {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			b = append(b, '-')
+		}
+		b = append(b, digits[c>>4], digits[c&15])
+	}
+	return b
 }
 
 // applyRunSeed fixes cfg.Seed and the run stamp it produces, and says out loud
@@ -89,7 +84,7 @@ func applyRunSeed(cfg *AutoBenchmarkConfig) error {
 	}
 	cfg.Seed = seed
 	cfg.RunID = runIDFromSeed(seed)
-	fmt.Printf("Run seed: %d (run-id %s) — pass --seed=%d to reproduce this run's content and markers\n",
+	fmt.Printf("Run seed: %d (run-id %s) — pass --seed=%d to reproduce this run's content\n",
 		seed, cfg.RunID, seed)
 	return nil
 }

@@ -160,7 +160,7 @@ func TestCalibrationConverges(t *testing.T) {
 	for _, typ := range []string{"openai", "anthropic"} {
 		f := &fakeTokenizer{charsPerToken: 4.6, fixed: 60}
 		cfg := calibrationCfg(t, f.server(t, typ == "anthropic"), typ)
-		res, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg), calibrationDocs)
+		res, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg))
 		if err != nil {
 			t.Fatalf("%s: %v (%s)", typ, err, res.describe())
 		}
@@ -186,12 +186,12 @@ func TestCalibrationExplicitBypass(t *testing.T) {
 	f := &fakeTokenizer{charsPerToken: 4.6}
 	cfg := calibrationCfg(t, f.server(t, false), "openai")
 	cfg.ReplayTokenScale = 1.3125
-	res, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg), calibrationDocs)
+	res, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg))
 	if err != nil || res.Scale != 1.3125 || res.Source != scaleSourceGiven || f.probes.Load() != 0 {
 		t.Fatalf("explicit scale: %+v %v, %d probes", res, err, f.probes.Load())
 	}
 	cfg.ReplayTokenScale, cfg.ReplayCharsPerToken = 0, 3.4
-	res, err = resolveReplayScale(context.Background(), cfg, nil, calibrationDocs)
+	res, err = resolveReplayScale(context.Background(), cfg, nil)
 	if err != nil || res.Scale != 0 || res.Source != scaleSourceCharsPerToken || f.probes.Load() != 0 {
 		t.Fatalf("chars-per-token: %+v %v", res, err)
 	}
@@ -205,7 +205,7 @@ func TestCalibrationExplicitBypass(t *testing.T) {
 func TestCalibrationDoesNotConverge(t *testing.T) {
 	f := &fakeTokenizer{constant: 1234}
 	cfg := calibrationCfg(t, f.server(t, false), "openai")
-	_, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg), calibrationDocs)
+	_, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg))
 	if err == nil || !strings.Contains(err.Error(), "did not come within 3%") {
 		t.Fatalf("want a non-convergence error, got %v", err)
 	}
@@ -222,7 +222,7 @@ func TestCalibratedRunHitsCapturedVolumeAndExcludesProbes(t *testing.T) {
 	f := &fakeTokenizer{charsPerToken: 4.6, fixed: 60}
 	ts := f.server(t, false)
 	cfg := calibrationCfg(t, ts, "openai")
-	res, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg), calibrationDocs)
+	res, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestCalibratedRunHitsCapturedVolumeAndExcludesProbes(t *testing.T) {
 	st := newTestAutoState(4)
 	sess := calibrationSession()
 	runRouterReplaySession(context.Background(), cfg, st, rdw, sess, 1,
-		endpointPicker{}, 30*time.Second, calibrationDocs, newConcurrencyGate(4, false))
+		endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 	_ = rdw.close()
 
 	n := len(sess.Instances[0].Requests)
@@ -264,32 +264,19 @@ func TestCalibratedRunHitsCapturedVolumeAndExcludesProbes(t *testing.T) {
 	t.Logf("scale %.4f: %s", res.Scale, v.summary())
 }
 
-// The scale multiplies tokenizable bytes only: a thinking signature and the
-// message structure keep their captured sizes.
-func TestScaleLeavesSignaturesAndStructure(t *testing.T) {
+// The scale multiplies what a server tokenizes. A thinking signature is not
+// that, so it is left out of a message's size at any scale.
+func TestScaleMultipliesTokenizedBytes(t *testing.T) {
 	m := RouterReplayMessage{Role: "assistant", Hash: "a", BlockTypes: []string{"thinking", "tool_use"}, Bytes: 4000, ToolUseIDs: []string{"c"}}
-	plain := buildMessageContent(m, calibrationDocs, replaySizing{}, nil)
-	scaled := buildMessageContent(m, calibrationDocs, replaySizing{Scale: 1.5}, nil)
-	if plain[0]["signature"] != scaled[0]["signature"] {
-		t.Error("the signature changed with the scale")
+	plain, scaled := messageBudget(m, replaySizing{}), messageBudget(m, replaySizing{Scale: 1.5})
+	if d := float64(scaled) - 1.5*float64(plain); d > 1 || d < -1 {
+		t.Errorf("message: %d -> %d bytes at scale 1.5", plain, scaled)
 	}
-	for _, c := range []struct {
-		name   string
-		get    func([]map[string]interface{}) string
-		factor float64
-	}{
-		{"thinking", func(b []map[string]interface{}) string { return b[0]["thinking"].(string) }, 1.5},
-		{"tool_use input", func(b []map[string]interface{}) string {
-			return b[1]["input"].(map[string]interface{})["_padding"].(string)
-		}, 1.5},
-	} {
-		a, b := len(c.get(plain)), len(c.get(scaled))
-		if d := float64(b) - c.factor*float64(a); d > 1 || d < -1 {
-			t.Errorf("%s: %d -> %d bytes at scale 1.5", c.name, a, b)
-		}
+	if plain < 1000 || plain > 1500 {
+		t.Errorf("%d of 4000 bytes kept: the signature is most of this message", plain)
 	}
 	spec := &RouterReplayToolsSpec{Count: 3, Bytes: 3000, Hash: "t"}
-	if a, b := len(toolDescriptions(spec, calibrationDocs, replaySizing{})[0]), len(toolDescriptions(spec, calibrationDocs, replaySizing{Scale: 2})[0]); b != 2*a {
+	if a, b := toolShares(spec, replaySizing{})[0], toolShares(spec, replaySizing{Scale: 2})[0]; b != 2*a {
 		t.Errorf("tool description %d -> %d at scale 2", a, b)
 	}
 }

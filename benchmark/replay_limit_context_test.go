@@ -66,7 +66,7 @@ func TestLimitContextRetiresAndCounts(t *testing.T) {
 	// 1k, then a 200k warm turn (190k cache read: 390k under the old sum),
 	// then 240k over the limit, then a turn that must never be sent.
 	runRouterReplaySession(context.Background(), cfg, st, rdw, limitContextSession(1_000, 200_000, 240_000, 250_000), 1,
-		endpointPicker{}, 30*time.Second, strings.Repeat("docs ", 100), newConcurrencyGate(4, false))
+		endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 	_ = rdw.close()
 
 	if n := sent.Load(); n != 2 {
@@ -109,7 +109,7 @@ func TestContextOverflowRetiresAndCounts(t *testing.T) {
 	cfg := AutoBenchmarkConfig{Model: fmt.Sprintf("dynamic/%s,type=openai,model=test-model", ts.URL), ReplayNoStamp: true}
 	st := newTestAutoState(4)
 	runRouterReplaySession(context.Background(), cfg, st, nil, limitContextSession(500, 900, 1_500), 1,
-		endpointPicker{}, 30*time.Second, strings.Repeat("docs ", 100), newConcurrencyGate(4, false))
+		endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 	if got := st.retired.load(); got != (retireTotals{ContextOverflow: 1}) {
 		t.Fatalf("retired = %+v, want one server context overflow", got)
 	}

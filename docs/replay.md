@@ -71,22 +71,92 @@ deterministically from each block's hash: same hash, same bytes, so the server's
 prefix cache hits the way the original traffic did, without shipping any real
 captured text.
 
-The capture keeps one byte count per system block, per tools array and per
-message (the canonical JSON of each), not per content block. Replay sends each
-of them at that size: a message's bytes, less the JSON structure of the message
-it rebuilds (roles, block types, tool ids and names), are split over all its
-content blocks by block-type weight: text 1000, `tool_use` input (a `_padding`
-string) 1736, `tool_result` content 2364, thinking 6394, anything else (images,
-documents, sent as text of their share) as text. The weights are fitted on raw
-captures that still had content, so each type's bytes summed over those
-messages match the real ones (`tool_use` 0.99, `tool_result` 1.05, text 1.00,
-thinking 0.99). A thinking block's share is 12% thinking text and 88%
-`signature`, as measured; a server does not tokenize the signature, and the
-OpenAI format has no place for it, so it is not sent there. The tools array's
-bytes go to the tool descriptions evenly. Both wire formats carry the same
-content otherwise. Token counts then follow from the
-serving tokenizer's density on the synthesized text (`--replay-chars-per-token`
-sizes from captured tokens instead).
+The capture keeps one byte count per system block, per tools array and per message
+(the canonical JSON of each). Replay sends each system block and message as one text
+of that size, and spreads the tools array's bytes evenly over the tool
+descriptions. A thinking block's signature, about 88% of its bytes, is left out of
+its message's size: a server does not tokenize it. What the instruction, the
+queries and the model's own outputs take is taken off the blocks around them, so
+the prompt keeps its captured size. Token counts then follow from the serving
+tokenizer's density on the ids (`--replay-chars-per-token` sizes from captured
+tokens instead).
+
+## Content
+
+Block sizes, roles, tools count, output budgets and the sharing between requests
+come from the capture. The text is a list of tree nodes ending in a query with one
+correct answer:
+
+```
+node: <id>, parent: <id>
+node: <id>, parent: <id>
+...
+paths: <id>, <id>, ...
+```
+
+The answer is one line per queried node: the node, then its ancestors up to the
+root.
+
+```
+<id> = <id> > <id> > <id>
+<id> = <id> > <id>
+...
+```
+
+- **Continuation.** The query stays in the history, the output the model actually
+  gave follows it as the assistant message, and new nodes come after that. A
+  request is the previous prompt, plus its output, plus new input. Where the
+  capture forks (a side question, an edited last message) the replay forks at the
+  same place. A turn that has no output in this run (history the capture opens
+  with, a failed request) carries the correct answer at the captured size.
+- **Output volume.** The query names nodes whose paths together come to just under
+  `max_tokens`, so a correct answer is whole and about as long as the capture's
+  output. Answers have to end by themselves: a model that finds its earlier answers
+  cut off in the history starts to stop short. The tokens an id takes are measured
+  on the server at the start of the run (two small probes). Budgets under two ids
+  (about 50 tokens) still cut the answer. Without `--verify`, `ignore_eos` is set as
+  well, which fills the last few percent.
+- **Verification.** Prompts are the same with and without `--verify`. The flag
+  compares each response with the correct answer, up to where the budget cut it, and
+  turns `ignore_eos` off; `--verify-force-eos` leaves it on, which scores exactly
+  the requests a run without `--verify` sends. Every ancestor is a separate lookup
+  somewhere in the prompt, and each line starts afresh, so one wrong lookup spoils
+  the rest of its line and no more. A budget that ends before the first ancestor
+  (about 25 tokens) is not scored.
+- **Example.** The conversation opens with one short query and its correct answer,
+  over nodes of the tools and system prompt, so sessions that share those share the
+  example. Without it some models start by describing the task instead of answering,
+  and go on doing so for the rest of the session.
+- **Summary.** An answer line is valid if it opens with a queried id and the right
+  ancestors follow in the right order; every other line is invalid, whatever it
+  says. Ids that were due are counted as correct, `wrong` (another id is in their
+  place) or `missing` (nothing is). `wrong` is the line to watch for corruption;
+  `missing` and `Invalid lines` follow from a model that does not answer as asked.
+- **Contamination.** Half of every id is a digest of the other half, so an id that
+  belongs to some other prompt is recognised, and told apart from one the model
+  made up, whichever run it is from. The other half says which block of content the
+  id is in, so the report names the session it came from, finished ones included,
+  says when that is the same session (another agent or branch), and when several
+  sessions share the block. An id from another kvlab run on the fleet is reported
+  as that.
+- **Determinism.** Ids and parents derive from the run seed and the captured hashes
+  of everything before them, so requests share content exactly as far as their
+  captures do, within a session and across sessions. `--seed` with
+  `--replay-token-scale` reproduces everything but the model's output.
+
+What it gives up: tool calls and results are sent as plain text messages of the
+same size, `tool_choice` is `none` (a tool call would replace the answer), and on
+the Anthropic format the model's thinking is not sent back.
+
+The correctness ratio is a measurement, not a pass mark. How well a model follows
+the paths depends on the model and falls as context grows, so the summary also
+breaks it down by context length. Compare runs of one model on the same sessions;
+corruption shows as a drop against that model's usual figure. A wrong answer stays
+in the history as given.
+
+Paths are predictable text once the first tokens of an id are out, so a server with
+speculative decoding decodes them faster than prose. Compare decode rates between
+replay runs, not with those of other traffic.
 
 ## Token calibration
 
@@ -107,9 +177,7 @@ kvlab calibrates a content scale against the running server:
    start.
 
 The scale multiplies the bytes of everything the server tokenizes: system text,
-tool descriptions (the same synthesized text, so the same density), and message
-content including `tool_use` input. JSON structure and thinking signatures keep
-their captured sizes, so the summary's input **bytes** conformity sits above
+tool descriptions and message text. JSON structure keeps its size, so the summary's input **bytes** conformity sits above
 100% by about the scale while input **token** conformity sits near 100%. The
 OpenAI, sglang and Anthropic paths read the probe's prompt tokens the same way
 they read every response's usage. `--limit-context` still compares captured
@@ -167,12 +235,12 @@ and as `vol=in:..,bytes:..,out:..` on the progress line:
   (system blocks + tools + messages). About 100% at scale 1, and above it by
   about the content scale when calibrated (see
   [Token calibration](#token-calibration)); slightly above from the run
-  stamp, output instruction and length ask; below when
+  stamp and instruction; below when
   `--replay-drop-late-system` leaves messages out, and on the OpenAI format,
-  whose message structure is lighter than the capture's Anthropic one and
-  which drops thinking signatures.
+  whose message structure is lighter than the capture's Anthropic one. Thinking
+  signatures are not sent on either.
 - **output**: completion tokens over the `max_tokens` each request carried;
-  ~100% under `ignore_eos`, ~90% under `--verify`.
+  ~100% under `ignore_eos`, about 96% under `--verify`.
 
 Each is a sum over the requests that completed without error. The request data
 carries the operands and per-request ratios: `volume_captured_input_tokens`,

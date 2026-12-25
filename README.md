@@ -135,15 +135,15 @@ curl -L -H "Authorization: Bearer $TOKEN" "https://quay.io/v2/$REPO/blobs/$LAYER
 ## Verify mode and performance mode
 
 The **default run has no verification** and gives the more precise performance
-numbers: nothing is injected into the prompts and `ignore_eos` stays on, so output
-volume is deterministic.
+numbers: `ignore_eos` stays on, so output volume is deterministic.
 
-`--verify` (router replay only) checks cache coherency during the run. It injects
-one deterministic UUID-style marker per user turn, asks later responses to recite
-a bounded window of them, and scans every response for a marker it never sent. It
-reports `PRESENCE_MISS` (the model did not repeat its own marker) and
-`CROSS_CONTAMINATION` (a response carried another session's marker) beside the
-throughput numbers.
+`--verify` (router replay only) checks cache coherency during the run. Every
+replayed request asks for paths through a tree its prompt defines, which has one
+correct answer (see [replay.md](docs/replay.md#content)). `--verify` compares each
+response with it and scans the response for ids that belong to other sessions. It
+reports correct, wrong and missing ids, invalid answer lines, and
+`CROSS_CONTAMINATION` (a response with another session's id) beside the throughput
+numbers.
 
 - The run **stops on the first contamination event**, freezing the fleet in the
   state that produced it; `--verify-continue-on-contamination` keeps it going.
@@ -158,9 +158,8 @@ throughput numbers.
 
 Helm: `verify.enabled`, `verify.continueOnContamination`, `verify.forceEos`.
 
-In most cases a verify run is representative for performance comparison. It can
-miss effects at cross-request boundaries, where a request continues from the tail
-of the previous one; a run without `--verify` aligns better there.
+Prompts are the same with and without `--verify`; only `ignore_eos` differs, as
+above.
 
 ## Router
 

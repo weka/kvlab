@@ -1,8 +1,6 @@
 package benchmark
 
 import (
-	"encoding/json"
-	"fmt"
 	"strings"
 	"testing"
 )
@@ -72,43 +70,6 @@ func walkStrings(v any, f func(string)) {
 		for k, e := range x {
 			f(k)
 			walkStrings(e, f)
-		}
-	}
-}
-
-// Every request body the replay builders produce from a normalized corpus
-// carries only the allowed set -- system blocks, tool descriptions, message
-// text, tool inputs/results and thinking alike -- on both wire formats and
-// at several content scales, even from a corpus dense in non-ASCII runes.
-func TestReplayPromptsFromNormalizedCorpusAreASCII(t *testing.T) {
-	embedded, err := GetEmbeddedDocs(0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, raw := range map[string]string{"multibyte": multiByteDocs, "embedded": embedded} {
-		docs := NormalizeCorpusASCII(raw)
-		sess := calibrationSession()
-		for _, scale := range []float64{0, 1, 1.6895, 0.731} {
-			sz := replaySizing{Scale: scale}
-			for _, req := range sess.Instances[0].Requests {
-				for _, api := range []string{"anthropic", "openai", "openai_sglang"} {
-					var body []byte
-					if api == "anthropic" {
-						body, _, err = buildAnthropicMessagesBody(req, docs, "m", "run-x", 0, 0, false, sz, nil)
-					} else {
-						body, _, err = buildOpenAIChatCompletionsBody(req, docs, "m", "run-x", 0, 0, false, sz, nil, "", "", api == "openai_sglang")
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					var v any
-					if err := json.Unmarshal(body, &v); err != nil {
-						t.Fatal(err)
-					}
-					what := fmt.Sprintf("%s corpus, %s, scale %v, request %d", name, api, scale, req.RequestID)
-					walkStrings(v, func(s string) { assertCorpusASCII(t, what, s) })
-				}
-			}
 		}
 	}
 }

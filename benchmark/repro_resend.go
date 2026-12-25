@@ -406,7 +406,7 @@ func (a *reproAttempt) judge(orig reproSignature, ref reproRef) {
 		a.Verdict = reproError
 		return
 	}
-	a.Signature, a.Detail = classifyReproResponse(a.response, a.content, a.reasoning, ref)
+	a.Signature, a.Detail = classifyReproResponse(a.response, a.content, a.reasoning, a.Usage.OutputTokens, ref)
 	a.Verdict = compareRepro(orig, a.Signature)
 }
 

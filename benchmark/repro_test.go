@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,7 +20,7 @@ import (
 
 // reproServer is an OpenAI-compatible streaming server whose answer is
 // either corrupt at character 0 (a lone U+FFFD as the first delta, the
-// GLM-5.3-Flash signature) or clean. backend, when set, is reported as the
+// GLM-5.3-Flash signature) or the right answer. backend, when set, is reported as the
 // upstream that served the request, the way the kvlab router reports it.
 type reproServer struct {
 	ts      *httptest.Server
@@ -28,6 +29,32 @@ type reproServer struct {
 	cached  int
 	mu      sync.Mutex
 	bodies  [][]byte
+}
+
+var (
+	nodeLineRe = regexp.MustCompile(`node: ([0-9a-f-]{36}), (?:root|parent: ([0-9a-f-]{36}))`)
+	queryRe    = regexp.MustCompile(`paths: ([0-9a-f-]{36}(?:, [0-9a-f-]{36})*)`)
+)
+
+// answerPaths answers the last query in a request body from the nodes in it.
+func answerPaths(body []byte) string {
+	parents := map[string]string{}
+	for _, m := range nodeLineRe.FindAllSubmatch(body, -1) {
+		parents[string(m[1])] = string(m[2])
+	}
+	queries := queryRe.FindAllSubmatch(body, -1)
+	if len(queries) == 0 {
+		return ""
+	}
+	var lines []string
+	for _, id := range strings.Split(string(queries[len(queries)-1][1]), ", ") {
+		var path []string
+		for at := parents[id]; at != ""; at = parents[at] {
+			path = append(path, at)
+		}
+		lines = append(lines, id+" = "+strings.Join(path, " > "))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func newReproServer(t *testing.T, garbage bool) *reproServer {
@@ -41,14 +68,15 @@ func newReproServer(t *testing.T, garbage bool) *reproServer {
 		if s.backend != "" {
 			w.Header().Set(reproBackendHeader, s.backend)
 		}
-		first, rest := "The", " answer is forty-two, and that is the whole of it."
-		if s.garbage.Load() {
-			first = "\ufffd"
+		first, rest := "\ufffd", "The answer is forty-two, and that is the whole of it."
+		if !s.garbage.Load() {
+			first, rest = "", answerPaths(body)
 		}
+		promptTokens := 1500 + len(body)/3
 		if !bytes.Contains(body, []byte(`"stream":true`)) {
 			w.Header().Set("Content-Type", "application/json")
 			b, _ := json.Marshal(first + rest)
-			fmt.Fprintf(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":%s},"finish_reason":"stop"}],"usage":{"prompt_tokens":1500,"completion_tokens":12,"total_tokens":1512,"prompt_tokens_details":{"cached_tokens":%d}}}`, b, s.cached)
+			fmt.Fprintf(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":%s},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":%d}}}`, b, promptTokens, s.cached)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -62,7 +90,7 @@ func newReproServer(t *testing.T, garbage bool) *reproServer {
 		}
 		chunk(first, lp)
 		chunk(rest, "")
-		fmt.Fprintf(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1500,\"completion_tokens\":12,\"total_tokens\":1512,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\n", s.cached)
+		fmt.Fprintf(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\n", promptTokens, s.cached)
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	t.Cleanup(s.ts.Close)
@@ -85,7 +113,7 @@ type reproRig struct {
 
 func newReproRig(t *testing.T, url string, dump bool, mode string) *reproRig {
 	t.Helper()
-	p := newContamTestPoster(t, url, newUUIDRegistry(), true)
+	p := newContamTestPoster(t, url, newGraphOwners(), true)
 	st := &autoState{stream: newCompletionStream(200)}
 	dir := t.TempDir()
 	if dump {
@@ -106,7 +134,7 @@ func (r *reproRig) turn(t *testing.T, turn int) RequestMetrics {
 	req := RouterReplayRequest{Stream: true, OutputTokens: 64, Messages: []RouterReplayMessage{userText(fmt.Sprintf("u%d", turn), 400)}}
 	var m RequestMetrics
 	captureStderr(t, func() {
-		m = r.p.do(context.Background(), req, strings.Repeat("docs ", 200), turn, "sess", "inst", 4, r.st, nil)
+		m = r.p.do(context.Background(), req, turn, "sess", "inst", 4, r.st)
 	})
 	if m.Error != nil {
 		t.Fatalf("turn %d: %v", turn, m.Error)
@@ -592,7 +620,7 @@ func TestLoneReplacementIsGarbage(t *testing.T) {
 		if !g.bad() || g.Replacement != 1 {
 			t.Errorf("%q: bad=%v replacement=%d", resp, g.bad(), g.Replacement)
 		}
-		sig, _ := classifyReproResponse(resp, "", "", reproRef{})
+		sig, _ := classifyReproResponse(resp, "", "", 0, reproRef{})
 		if sig.Kind != reproKindGarbage {
 			t.Errorf("%q: repro kind %q", resp, sig.Kind)
 		}

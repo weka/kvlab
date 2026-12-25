@@ -15,10 +15,9 @@ import (
 // is the fleet's behaviour or this code's.
 //
 // Every other output here is derived: the JSONL records counts, the summary
-// records ratios, and a PRESENCE_MISS says only that an expected marker was
-// not in the response. It cannot say whether the marker reached the prompt,
-// whether the recite instruction was intelligible, or what the model said
-// instead — and those are three different defects with the same number.
+// records ratios, and a missing id says only that it was not in the response.
+// It cannot say whether the node reached the prompt, whether the query was
+// intelligible, or what the model said instead — and those are three different defects with the same number.
 //
 // So this writes what actually crossed the wire and nothing else: the exact
 // bytes posted, the exact bytes received (tee'd off the response body, so SSE
@@ -60,7 +59,7 @@ const (
 	// bytes are gone — and a corrupt response is rare enough that keeping
 	// every one of them costs nothing next to re-running the arm.
 	dumpGarbage
-	// dumpMisses (--dump-miss-dir) writes exchanges with a presence miss (or
+	// dumpMisses (--dump-miss-dir) writes exchanges with a wrong or missing id (or
 	// garbage), or only those with a substituted miss when onlySubstituted.
 	dumpMisses
 )
@@ -159,21 +158,25 @@ type dumpMeta struct {
 	// capture exists to spare them.
 	MissSubstituted int `json:"miss_substituted,omitempty"`
 	MissAbsent      int `json:"miss_absent,omitempty"`
-	// Strays: the wrong-turn markers behind MissSubstituted (uuid, turn index,
+	// Strays: the ids given in place of those due (id, index in the prompt,
 	// content/reasoning channel).
-	Strays           []strayMarker `json:"stray_markers,omitempty"`
-	ReciteEchoedTags bool          `json:"recite_echoed_tags,omitempty"`
-	ReciteNoIDs      bool          `json:"recite_no_ids,omitempty"`
-	BudgetShort      bool          `json:"recite_budget_short,omitempty"`
-	Garbage          bool          `json:"response_garbage,omitempty"`
-	GarbageVerdict   string        `json:"garbage_verdict,omitempty"`
+	Strays         []strayMarker `json:"stray_markers,omitempty"`
+	AnswerLines    int           `json:"answer_lines,omitempty"`
+	InvalidLines   int           `json:"invalid_lines,omitempty"`
+	BudgetShort    bool          `json:"recite_budget_short,omitempty"`
+	Garbage        bool          `json:"response_garbage,omitempty"`
+	GarbageVerdict string        `json:"garbage_verdict,omitempty"`
 }
 
 // dump writes one exchange: the request, the raw response, the readable
 // merge, and the verdict. Errors are reported once and never fail the
 // request: a capture is an observation, and an observation must not be able to
 // break the thing it observes.
-func (d *requestDumper) dump(meta dumpMeta, request, response, merged []byte) {
+//
+// scored is the text the checks read. The readable merge is made from it here,
+// past the filters: it parses the whole stream again, and under --verify this
+// is called for every request while almost none is written.
+func (d *requestDumper) dump(meta dumpMeta, request, response []byte, scored string) {
 	if d == nil {
 		return
 	}
@@ -212,7 +215,7 @@ func (d *requestDumper) dump(meta dumpMeta, request, response, merged []byte) {
 	}
 	write(".request.json", request)
 	write(".response.raw", response)
-	write(".response.merged.txt", merged)
+	write(".response.merged.txt", mergedResponse(scored, response))
 	if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
 		write(".meta.json", append(b, '\n'))
 	}

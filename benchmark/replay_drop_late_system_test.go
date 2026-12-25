@@ -52,9 +52,7 @@ func TestDropLateSystemNoOp(t *testing.T) {
 		if n != 0 || msgHashes(got.Messages) != msgHashes(msgs) {
 			t.Fatalf("not a no-op for %s: dropped %d", msgHashes(msgs), n)
 		}
-		a, ca, _ := buildOpenAIChatCompletionsBody(req, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-		b, cb, _ := buildOpenAIChatCompletionsBody(got, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-		if !bytes.Equal(a, b) || ca != cb {
+		if !bytes.Equal(wireBytes(t, req, "openai", "run", replaySizing{}), wireBytes(t, got, "openai", "run", replaySizing{})) {
 			t.Fatal("body changed for a request with no late system message")
 		}
 	}
@@ -79,7 +77,7 @@ func TestDropLateSystemSessionPrefixConsistent(t *testing.T) {
 	// Turn boundaries: each request ends at a user/tool or reminder message.
 	ends := []int{2, 4, 5, 7, 8, 10}
 	var prevMsgs []RouterReplayMessage
-	var prevWire []interface{}
+	live, prevWire := newGraphSession(), ""
 	for _, e := range ends {
 		req := RouterReplayRequest{MaxTokens: 64, OutputTokens: 32, Messages: append([]RouterReplayMessage(nil), full[:e]...)}
 		got, _ := dropLateSystemMessages(req)
@@ -91,27 +89,12 @@ func TestDropLateSystemSessionPrefixConsistent(t *testing.T) {
 		if !strings.HasPrefix(msgHashes(got.Messages), msgHashes(prevMsgs)) {
 			t.Fatalf("turn ending %d: %s does not extend %s", e, msgHashes(got.Messages), msgHashes(prevMsgs))
 		}
-		body, _, err := buildOpenAIChatCompletionsBody(got, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-		if err != nil {
-			t.Fatal(err)
+		p := live.prompt(got, "run", replaySizing{}, 64)
+		if !strings.HasPrefix(flat(p), prevWire) {
+			t.Fatalf("turn ending %d: what is sent does not extend the previous turn's", e)
 		}
-		var parsed struct {
-			Messages []interface{} `json:"messages"`
-		}
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			t.Fatal(err)
-		}
-		// The previous turn's last wire message carries the tail ask, so
-		// compare everything before it.
-		if len(prevWire) > 0 {
-			k := len(prevWire) - 1
-			pa, _ := json.Marshal(prevWire[:k])
-			pb, _ := json.Marshal(parsed.Messages[:k])
-			if !bytes.Equal(pa, pb) {
-				t.Fatalf("turn ending %d: wire messages do not extend the previous turn's", e)
-			}
-		}
-		prevMsgs, prevWire = got.Messages, parsed.Messages
+		live.record(p.key, graphTurn{query: p.query, content: p.answerText})
+		prevMsgs, prevWire = got.Messages, flat(p)
 	}
 }
 

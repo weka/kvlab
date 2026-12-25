@@ -9,8 +9,8 @@ package benchmark
 //     request to finish before its own first turn)
 //   - sibling fan-out concurrency (when a parent's response carried K Agent
 //     tool_uses, the K children may run in parallel)
-//   - per-request input length (bytes drawn from the embedded docs sized to
-//     the original input_tokens)
+//   - per-request input length (content generated at the captured size,
+//     see replay_graph.go)
 //   - per-request output budget (max_tokens = original output_tokens)
 //
 // Concurrency model: the existing series-pool is reused as-is. Each series
@@ -127,6 +127,9 @@ type RouterReplayRequest struct {
 	// dispatch from the session's pass, because a poster is shared across a
 	// series and cannot hold a value that varies per pass.
 	passStamp string
+	// graph is the live side of the session the request belongs to. On the
+	// request for the same reason passStamp is.
+	graph *graphSession
 	// hoistedSystem is the number of leading Messages that hoistSystemMessages
 	// moved there (--replay-system-first). The Anthropic body builder emits
 	// them as system text blocks rather than as messages; the OpenAI builder
@@ -842,7 +845,6 @@ func runRouterReplaySeriesLoop(
 	rdw *requestDataWriter,
 	queue *routerReplayStream,
 	picker endpointPicker,
-	docs string,
 	updateSnap func(*autoState),
 	gate *concurrencyGate,
 ) {
@@ -868,7 +870,7 @@ func runRouterReplaySeriesLoop(
 		seriesNum := idx + 1
 		sessCtx := withSession(benchCtx, int(st.sessionsStarted.Add(1)))
 		runRouterReplaySession(sessCtx, cfg, st, rdw,
-			sess, seriesNum, picker, reqTimeout, docs, gate)
+			sess, seriesNum, picker, reqTimeout, gate)
 		st.live.endLine(slotOf(sessCtx))
 		// The session ended: drop its active-dataset snapshot.
 		st.datasetTracker.Reset(seriesNum)
@@ -910,7 +912,6 @@ func runRouterReplaySession(
 	seriesNum int,
 	picker endpointPicker,
 	reqTimeout time.Duration,
-	docs string,
 	gate *concurrencyGate,
 ) {
 	includeRole := buildRoleFilter(cfg.RouterReplayRoles)
@@ -941,20 +942,13 @@ func runRouterReplaySession(
 	// was into the past. It shows up as fidelity rather than lateness: the
 	// branch simply waits, so nothing is reported late while the replay runs
 	// slower than the capture it is reproducing.
-	// The session's markers, derived from the block hashes it already carries
-	// — no file pass, no lookahead. Held live for exactly as long as the
-	// session runs: the registry's refcount is what makes a block shared by
-	// two concurrent sessions visible, and what bounds the set that
-	// cross-contamination is scored against. See replay_uuid_registry.go.
 	carryContentSeeds(&sess)
-	var su *sessionUUIDs
+	graph := newGraphSession()
 	if cfg.Verify {
-		if su = buildSessionUUIDs(sess, passStamp); su != nil {
-			cfg.uuidRegistry.Acquire(su.uuids, uuidHolder{
-				Series: seriesNum, SessionID: sess.SessionID, FileIdx: sess.fileIdx, Pass: sess.pass,
-			})
-			defer cfg.uuidRegistry.Release(su.uuids)
-		}
+		cfg.graphs.add(graph, uuidHolder{
+			Series: seriesNum, SessionID: sess.SessionID, FileIdx: sess.fileIdx, Pass: sess.pass,
+		})
+		defer cfg.graphs.finish(graph)
 	}
 
 	sessionOrigin := st.skipClk.Now()
@@ -1013,7 +1007,7 @@ func runRouterReplaySession(
 			}
 			runRouterReplayInstance(benchCtx, cfg, st, rdw,
 				sess.SessionID, sess.StartTs, sessionOrigin, &covered,
-				passStamp, seriesNum, inst, picker, reqTimeout, docs, requestDone, requestEnd, gate, su)
+				passStamp, seriesNum, inst, picker, reqTimeout, requestDone, requestEnd, gate, graph)
 		}()
 	}
 	wg.Wait()
@@ -1066,11 +1060,10 @@ func runRouterReplayInstance(
 	inst RouterReplayInstance,
 	picker endpointPicker,
 	reqTimeout time.Duration,
-	docs string,
 	requestDone map[uint64]chan struct{},
 	requestEnd map[uint64]*atomic.Int64,
 	gate *concurrencyGate,
-	su *sessionUUIDs,
+	graph *graphSession,
 ) {
 	defer func() {
 		for _, r := range inst.Requests {
@@ -1113,17 +1106,11 @@ func runRouterReplayInstance(
 		poster.dumper = cfg.dumper
 		poster.limitContext = cfg.LimitContext
 		poster.replayCharsPerToken = cfg.ReplayCharsPerToken
-		poster.replayTokenScale = cfg.replayScale.Scale
+		poster.replayTokenScale, poster.replayIDTokens = cfg.replayScale.Scale, cfg.replayScale.IDTokens
 		poster.systemFirst = cfg.ReplaySystemFirst
-		// UUID cache-coherency injection (--verify, router
-		// path). Everything set here is global and read-only — the same seed
-		// and the same registry go on every poster in the run (see also the
-		// picker pool in auto.go) — so a poster shared across sessions under
-		// multi-endpoint routing is safe: the session's own turn view is
-		// passed in per request rather than cached here.
 		if cfg.Verify {
 			poster.uuidEnabled = true
-			poster.registry = cfg.uuidRegistry
+			poster.graphs = cfg.graphs
 			poster.continueOnContamination = cfg.VerifyContinueOnContamination
 		}
 	}
@@ -1181,6 +1168,7 @@ func runRouterReplayInstance(
 			return
 		}
 		req.passStamp = passStamp
+		req.graph = graph
 		if skipNoUsage(cfg, req) {
 			// No usage was captured for this request, so its output size is
 			// unknown; sending it would fall back to max_tokens. It is not
@@ -1323,9 +1311,9 @@ func runRouterReplayInstance(
 		// seriesNum directly, so a shared poster safely serves any session.
 		st.skipClk.AddInflight(1)
 		if reqPoster.dryRun {
-			metrics = reqPoster.dryDo(reqCtx, req, docs, ti+1, sessionID, inst.InstanceID, seriesNum, st, su)
+			metrics = reqPoster.dryDo(reqCtx, req, ti+1, sessionID, inst.InstanceID, seriesNum, st)
 		} else {
-			metrics = reqPoster.do(reqCtx, req, docs, ti+1, sessionID, inst.InstanceID, seriesNum, st, su)
+			metrics = reqPoster.do(reqCtx, req, ti+1, sessionID, inst.InstanceID, seriesNum, st)
 		}
 		st.skipClk.AddInflight(-1)
 		endAt := pacer.clk.Now()

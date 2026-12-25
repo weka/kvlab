@@ -877,24 +877,21 @@ func (c *BenchmarkAutoOptions) validateVerify() error {
 	// --verify is ROUTER-REPLAY ONLY, and says so at startup rather than
 	// running and reporting nothing.
 	//
-	// A marker is derived from a replay-v3 block hash and appended to that
-	// block's synthesized content, which is what keeps two requests carrying
-	// the same turn byte-identical. No other mode has block hashes: synthetic
-	// prompts are generated per request and the dataset path replays raw text,
-	// so there is nothing stable to key a marker to. Silently ignoring the
-	// flag there would produce a run whose validation section reads all
+	// Only a router replay's prompts end in a query with a known answer. The
+	// synthetic and dataset modes send prose, which has none to compare a
+	// response with. Silently ignoring the flag there would produce a run whose validation section reads all
 	// zeroes — indistinguishable from a fleet that passed.
 	if c.Verify {
 		switch {
 		case c.RouterReplayFile == "":
-			return fmt.Errorf("--verify requires --router-replay-file: coherency markers key off " +
-				"replay-v3 block hashes, which no other benchmark mode has")
+			return fmt.Errorf("--verify requires --router-replay-file: only its prompts " +
+				"ask a question with a known answer")
 		case c.FromDataset != "":
 			return fmt.Errorf("--verify is not supported with --from-dataset: the dataset path " +
-				"replays raw text with no block hashes to key a marker to")
+				"replays raw text, which has no known answer to compare a response with")
 		case c.DocsDir != "":
 			return fmt.Errorf("--verify is not supported with --docs-dir (synthetic mode): prompts " +
-				"are generated per request, so a marker has nothing stable to attach to")
+				"have no known answer to compare a response with")
 		}
 	}
 	return nil
@@ -909,7 +906,7 @@ func (c *BenchmarkAutoOptions) validateVerify() error {
 // erroring on it would reject every non-verify run in the tool.
 func (c *BenchmarkAutoOptions) validateDumpGarbage() error {
 	if c.DumpMissDir != "" && !c.Verify {
-		return fmt.Errorf("--dump-miss-dir requires --verify: presence is only scored during coherency verification")
+		return fmt.Errorf("--dump-miss-dir requires --verify: answers are only scored with it")
 	}
 	if c.DumpGarbageDir != "" && !c.Verify {
 		return fmt.Errorf("--dump-garbage-dir requires --verify: responses are only scanned for " +

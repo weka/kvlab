@@ -28,7 +28,7 @@ import (
 // backend that served it, and the bad response it produced, which is what
 // this keeps for:
 //
-//   - every CROSS_CONTAMINATION hit: another conversation's marker in a
+//   - every CROSS_CONTAMINATION hit: another session's id in a
 //     response has no innocent cause, so every one is kept;
 //   - every DEAD instance, by the two shapes replay_verify_instance.go
 //     already tracks: back-to-back garbage (both responses of the run are
@@ -209,21 +209,28 @@ func reproUsageOf(m *RequestMetrics) reproUsage {
 	}
 }
 
-// reproRef is what a response is judged against: the markers the request
-// asked for, the ones its prompt carried, and the other conversation's
-// markers the bad response leaked.
+// reproRef is what a response is judged against: the ids that were
+// due, the ones its prompt carried, and the other sessions' ids the bad
+// response leaked.
 type reproRef struct {
 	Expected []string `json:"expected_uuids,omitempty"`
 	Own      []string `json:"own_uuids,omitempty"`
 	Leaked   []string `json:"leaked_uuids,omitempty"`
+	// Answer is the whole correct answer. An id is due at one place, so a
+	// response is scored against the answer and not for holding each expected
+	// id. Empty in captures made by a build that asked for ids by turn.
+	Answer string `json:"expected_answer,omitempty"`
+	// MaxTokens is the output budget; a response that used it up was cut off
+	// and owes the answer only as far as it had room for.
+	MaxTokens int `json:"max_tokens,omitempty"`
 	// PromptReplacement: the prompt carries U+FFFD, so a U+FFFD in the
 	// response may be an echo of it and is not scored as garbage.
 	PromptReplacement bool `json:"prompt_has_replacement,omitempty"`
 }
 
 // reproSignature is one response's verdict, by the benchmark's own
-// classifiers: classifyGarbage and garbageVerdictOf for corruption, the
-// recite presence check, and the leaked markers.
+// classifiers: classifyGarbage and garbageVerdictOf for corruption, the score
+// of the answer, and the leaked ids.
 type reproSignature struct {
 	// Kind is the most specific fault: cross_contamination, garbage,
 	// presence_miss, or clean.
@@ -255,7 +262,7 @@ const (
 	reproError      = "error"
 )
 
-// leakedMarker strips findLeakedUUIDs' "(series=N...)" owner label.
+// leakedMarker strips a "(series=N...)" owner label.
 func leakedMarker(s string) string {
 	if i := strings.IndexByte(s, '('); i > 0 {
 		return s[:i]
@@ -264,11 +271,10 @@ func leakedMarker(s string) string {
 }
 
 // classifyReproResponse judges a response the way do() judges a run's:
-// presence over the union of the merged text and each channel, corruption by
-// classifyGarbage. Contamination is detected by ref.Leaked: a resend has no
-// live marker registry, so what it can see is whether the same foreign
-// markers come back.
-func classifyReproResponse(resp, content, reasoning string, ref reproRef) (reproSignature, string) {
+// the answer against the correct one, corruption by classifyGarbage. A resend
+// has no table of owners, so contamination is whether the same foreign ids
+// (ref.Leaked) come back.
+func classifyReproResponse(resp, content, reasoning string, outputTokens int, ref reproRef) (reproSignature, string) {
 	sig := reproSignature{Kind: reproKindClean, FirstBadRune: -1}
 	has := func(u string) bool {
 		return strings.Contains(resp, u) || strings.Contains(content, u) || strings.Contains(reasoning, u)
@@ -278,9 +284,18 @@ func classifyReproResponse(resp, content, reasoning string, ref reproRef) (repro
 			sig.Leaked = append(sig.Leaked, u)
 		}
 	}
-	for _, u := range ref.Expected {
-		if !has(u) {
-			sig.Missing = append(sig.Missing, u)
+	if ref.Answer != "" {
+		s := scoreGraphAnswer(ref.Answer, answerChannel(&RequestMetrics{ContentOnly: content, ReasoningOnly: reasoning}), outputTokens >= ref.MaxTokens)
+		for i, u := range s.Expected {
+			if !s.Found[i] {
+				sig.Missing = append(sig.Missing, u)
+			}
+		}
+	} else {
+		for _, u := range ref.Expected {
+			if !has(u) {
+				sig.Missing = append(sig.Missing, u)
+			}
 		}
 	}
 	detail := ""
@@ -308,7 +323,7 @@ func classifyReproResponse(resp, content, reasoning string, ref reproRef) (repro
 }
 
 // compareRepro is a resend's verdict against the original: the same fault
-// again (for garbage: the same verdict class; for a miss: the same markers
+// again (for garbage: the same verdict class; for a miss: the same ids
 // missing), none at all, or a different one.
 func compareRepro(orig, got reproSignature) string {
 	if got.Kind == reproKindClean || got.Kind == reproKindEchoed {
@@ -655,20 +670,15 @@ func copyFile(src, dst string) error {
 const reproBackendHeader = "X-Kvlab-Backend"
 
 // reproExchangeFor assembles the exchange do() hands to the capture.
-func (p *replayPoster) reproExchangeFor(m *RequestMetrics, req RouterReplayRequest, inj *uuidInjection,
+func (p *replayPoster) reproExchangeFor(m *RequestMetrics, req RouterReplayRequest, ids []string, graphAnswer string,
 	attemptURL, xRequestID, sessionID, instanceID string, seriesNum, turnIdx int,
 	sentAt time.Time, resp *http.Response, body, raw []byte) *reproExchange {
-	ref := reproRef{Expected: m.ExpectedUUIDs, PromptReplacement: promptHasReplacement(body)}
-	if inj != nil {
-		for _, st := range inj.StampByHash {
-			ref.Own = append(ref.Own, st.UUID)
-		}
-		slices.Sort(ref.Own)
-	}
+	ref := reproRef{Expected: m.ExpectedUUIDs, Answer: graphAnswer, MaxTokens: m.OutputTarget, PromptReplacement: promptHasReplacement(body)}
+	ref.Own = slices.Sorted(slices.Values(ids))
 	for _, l := range m.LeakedUUIDs {
 		ref.Leaked = append(ref.Leaked, leakedMarker(l))
 	}
-	sig, detail := classifyReproResponse(m.Response, m.ContentOnly, m.ReasoningOnly, ref)
+	sig, detail := classifyReproResponse(m.Response, m.ContentOnly, m.ReasoningOnly, m.UsageData.OutputTokens.Count, ref)
 	path := attemptURL
 	if u, err := url.Parse(attemptURL); err == nil {
 		path = u.Path

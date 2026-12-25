@@ -40,7 +40,7 @@ func toolResultMsg(hash string, bytes int, cc string) RouterReplayMessage {
 
 // sentMessage is message i of a built request body (after any leading
 // system messages, which the OpenAI paths add), with cache_control
-// removed, as JSON: the content the server tokenizes for it.
+// removed, as JSON, up to its query: the content the server tokenizes for it.
 func sentMessage(t *testing.T, body []byte, i int) string {
 	t.Helper()
 	var b struct {
@@ -60,31 +60,22 @@ func sentMessage(t *testing.T, body []byte, i int) string {
 			}
 		}
 	}
-	out, _ := json.Marshal(m)
-	return string(out)
+	out, _ := json.Marshal(m["content"])
+	content, _, _ := strings.Cut(string(out), "paths: ")
+	return content
 }
 
 // bodies builds req as the Anthropic, OpenAI and sglang paths send it.
-func bodies(t *testing.T, req RouterReplayRequest, docs string, inj *uuidInjection) map[string][]byte {
+func bodies(t *testing.T, req RouterReplayRequest) map[string][]byte {
 	t.Helper()
-	sz := replaySizing{Scale: 1.3}
-	a, _, err := buildAnthropicMessagesBody(req, docs, "m", "", 0, 0, false, sz, inj)
-	if err != nil {
-		t.Fatal(err)
+	out := map[string][]byte{}
+	for _, api := range []string{"anthropic", "openai", "openai_sglang"} {
+		out[api] = wireBytes(t, req, api, "", replaySizing{Scale: 1.3})
 	}
-	o, _, err := buildOpenAIChatCompletionsBody(req, docs, "m", "", 0, 0, false, sz, inj, "", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, _, err := buildOpenAIChatCompletionsBody(req, docs, "m", "", 0, 0, false, sz, inj, "", "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return map[string][]byte{"anthropic": a, "openai": o, "sglang": s}
+	return out
 }
 
 func TestCarryContentSeedsCacheControlOnlyChange(t *testing.T) {
-	docs := strings.Repeat("the quick brown fox jumps over the lazy dog. ", 400)
 	base := toolResultMsg("x", 0, "")
 	for _, ttl := range []string{"", "1h"} {
 		d := ccDelta(t, base, ttl)
@@ -93,7 +84,7 @@ func TestCarryContentSeedsCacheControlOnlyChange(t *testing.T) {
 		sess := twoTurn(last, next)
 		carryContentSeeds(&sess)
 		reqs := sess.Instances[0].Requests
-		b1, b2 := bodies(t, reqs[0], docs, nil), bodies(t, reqs[1], docs, nil)
+		b1, b2 := bodies(t, reqs[0]), bodies(t, reqs[1])
 		for path := range b1 {
 			if sentMessage(t, b1[path], 1) != sentMessage(t, b2[path], 1) {
 				t.Errorf("ttl %q %s: message without cache_control sent with new content", ttl, path)
@@ -122,7 +113,6 @@ func TestCarryContentSeedsStringFormText(t *testing.T) {
 }
 
 func TestCarryContentSeedsRealChangeGetsNewContent(t *testing.T) {
-	docs := strings.Repeat("lorem ipsum dolor sit amet ", 600)
 	d := ccDelta(t, toolResultMsg("x", 0, ""), "")
 	for name, next := range map[string]RouterReplayMessage{
 		"bytes":   toolResultMsg("without-cc", 5000+d-100, ""),
@@ -135,17 +125,16 @@ func TestCarryContentSeedsRealChangeGetsNewContent(t *testing.T) {
 		if got := reqs[1].Messages[1].contentSeed(); got != "without-cc" {
 			t.Errorf("%s: seed %q, want its own hash", name, got)
 		}
-		b1, b2 := bodies(t, reqs[0], docs, nil), bodies(t, reqs[1], docs, nil)
+		b1, b2 := bodies(t, reqs[0]), bodies(t, reqs[1])
 		if sentMessage(t, b1["openai"], 1) == sentMessage(t, b2["openai"], 1) {
 			t.Errorf("%s: changed message sent with the old content", name)
 		}
 	}
 }
 
-// A carried seed sticks to the hash for the rest of the instance, survives a
-// fresh pass over the same session, and keeps the message's verify stamp.
-func TestCarryContentSeedsDeterministicAndStamped(t *testing.T) {
-	docs := strings.Repeat("abcdefghij ", 900)
+// A carried seed sticks to the hash for the rest of the instance and survives a
+// fresh pass over the same session.
+func TestCarryContentSeedsDeterministic(t *testing.T) {
 	txt := RouterReplayMessage{Role: "user", BlockTypes: []string{"text"}}
 	d := ccDelta(t, txt, "")
 	last := RouterReplayMessage{Role: "user", Hash: "u-cc", BlockTypes: []string{"text"}, Bytes: 1500 + d, CacheControl: "ephemeral"}
@@ -171,25 +160,8 @@ func TestCarryContentSeedsDeterministicAndStamped(t *testing.T) {
 	if r[2].Messages[3].contentSeed() != "tail" {
 		t.Errorf("tail losing its marker: seed %q, want tail", r[2].Messages[3].contentSeed())
 	}
-	su := buildSessionUUIDs(s1, "stamp")
-	if _, ok := su.hashToTurn["u"]; ok {
-		t.Error("carried message got a turn of its own")
-	}
-	p := &replayPoster{uuidEnabled: true}
-	inj1, inj2 := p.buildInjection(r[0], su), p.buildInjection(r[1], su)
-	if inj1 == nil || inj2 == nil {
-		t.Fatal("no injection for a request carrying a qualifying turn")
-	}
-	c1, _ := json.Marshal(buildMessageContent(r[0].Messages[1], docs, replaySizing{}, inj1.StampByHash))
-	c2, _ := json.Marshal(buildMessageContent(r[1].Messages[1], docs, replaySizing{}, inj2.StampByHash))
-	if string(c1) != string(c2) {
-		t.Error("stamped message differs between turns")
-	}
-	if !strings.Contains(string(c1), "turn-2 id: ") {
-		t.Errorf("stamp missing: %s", c1)
-	}
-	o1 := bodies(t, s1.Instances[0].Requests[2], docs, nil)
-	o2 := bodies(t, s2.Instances[0].Requests[2], docs, nil)
+	o1 := bodies(t, s1.Instances[0].Requests[2])
+	o2 := bodies(t, s2.Instances[0].Requests[2])
 	for path := range o1 {
 		if string(o1[path]) != string(o2[path]) {
 			t.Errorf("%s: a fresh pass over the session sent different bytes", path)

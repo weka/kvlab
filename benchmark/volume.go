@@ -18,14 +18,14 @@ import (
 //     bytes (system blocks + tools + messages, each the canonical JSON the
 //     capture measured). Replay sizes every part to its captured bytes, so
 //     this sits at ~100% at scale 1 and above it by about a calibrated
-//     content scale: a little above from the run stamp, the output
-//     instruction and the length ask, below where --replay-drop-late-system
+//     content scale: a little above from the run stamp and the
+//     instruction, below where --replay-drop-late-system
 //     leaves messages out or where the OpenAI shape spends fewer bytes on
-//     structure than the capture's Anthropic one and drops thinking
-//     signatures.
+//     structure than the capture's Anthropic one. Thinking signatures
+//     are not sent on either.
 //   - output: completion tokens over the max_tokens each request carried.
 //     ~100% under ignore_eos by construction; under --verify it scores how
-//     well the per-request length ask alone reproduces the captured output.
+//     well the query alone reproduces the captured output.
 //
 // Each ratio sums over the requests that completed without error and carried
 // its operands, so a run's figure is a token-weighted (or byte-weighted)

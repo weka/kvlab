@@ -854,7 +854,7 @@ func thinkSessionTimes(t *testing.T, think bool, respond time.Duration) time.Dur
 	}
 	st := newTestAutoState(4)
 	runRouterReplaySession(context.Background(), cfg, st, nil, sess, 1,
-		endpointPicker{}, 30*time.Second, strings.Repeat("docs ", 100), newConcurrencyGate(4, false))
+		endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 	mu.Lock()
 	defer mu.Unlock()
 	if len(arrivals) != 2 {
@@ -926,7 +926,7 @@ func TestRealtimeThinkSpawnReference(t *testing.T) {
 	}
 	st := newTestAutoState(4)
 	runRouterReplaySession(context.Background(), cfg, st, nil, sess, 1,
-		endpointPicker{}, 30*time.Second, strings.Repeat("docs ", 100), newConcurrencyGate(4, false))
+		endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
 	mu.Lock()
 	defer mu.Unlock()
 	gap := arrivals["child"].Sub(arrivals["parent"])

@@ -2,11 +2,12 @@ package benchmark
 
 import (
 	"fmt"
-	"github.com/weka/kvlab/llm"
 	"math/rand"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/weka/kvlab/llm"
 )
 
 // TestLiveDemoServer serves a synthetic live view for manual and headless-browser

@@ -29,29 +29,15 @@ func TestSynthTextIsValidUTF8AtExactSize(t *testing.T) {
 	}
 }
 
-// No prompt the replay builders generate carries invalid UTF-8 or U+FFFD,
-// on either wire format and at any content scale, over a corpus where byte
-// cuts would almost always split a rune.
-func TestGeneratedReplayPromptsAreValidUTF8(t *testing.T) {
-	sess := calibrationSession()
+// A replay prompt is printable ASCII and newlines, on every wire format and at
+// any content scale, so a U+FFFD in a response is never an echo of it.
+func TestGeneratedReplayPromptsAreASCII(t *testing.T) {
 	for _, scale := range []float64{0, 1, 1.6895, 0.731} {
-		sz := replaySizing{Scale: scale}
-		for _, req := range sess.Instances[0].Requests {
+		for _, req := range calibrationSession().Instances[0].Requests {
 			for _, api := range []string{"anthropic", "openai", "openai_sglang"} {
-				var body []byte
-				var err error
-				if api == "anthropic" {
-					body, _, err = buildAnthropicMessagesBody(req, multiByteDocs, "m", "run-x", 0, 0, false, sz, nil)
-				} else {
-					body, _, err = buildOpenAIChatCompletionsBody(req, multiByteDocs, "m", "run-x", 0, 0, false, sz, nil, "", "", api == "openai_sglang")
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !utf8.Valid(body) || promptHasReplacement(body) {
-					i := strings.Index(string(body), "\\ufffd")
-					t.Fatalf("%s scale %v request %d: prompt carries U+FFFD / invalid UTF-8 near %d: %.80s",
-						api, scale, req.RequestID, i, string(body[max(0, i-40):]))
+				body := wireBytes(t, req, api, "run-x", replaySizing{Scale: scale})
+				if i := strings.IndexFunc(string(body), func(r rune) bool { return r < ' ' || r > '~' }); i >= 0 || promptHasReplacement(body) {
+					t.Fatalf("%s scale %v request %d: not ASCII at %d", api, scale, req.RequestID, i)
 				}
 			}
 		}

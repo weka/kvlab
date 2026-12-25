@@ -230,28 +230,15 @@ type AutoBenchmarkConfig struct {
 	// corpus dispatches and in what order; see routerReplayStreamOpts.
 	ReplayStrategy string
 	ReplayFrom     string
-	// UUID-based cache-coherency validation (--verify). ROUTER
-	// PATH ONLY (cfg.RouterReplayFile != ""); the CLI rejects this combined
-	// with --from-dataset (see cli/benchmark_commands.go). One deterministic
-	// UUID is injected per user turn, spread through the conversation
-	// (rather than clustered at a session boundary) — see the package doc
-	// in replay_router_uuid.go for the full design. Each request recites a
-	// bounded WINDOW (first turn + up to 3 most-recent turns, excluding the
-	// current turn, capped at 4), keeping the recite cost/response budget
-	// constant regardless of session length.
+	// Verify (--verify) scores every response of a router replay against its
+	// query's correct answer and scans it for other sessions' ids; see
+	// replay_graph.go. The CLI rejects it with any other mode.
 	Verify bool
 	// Seed seeds the UUID generator (see newUUIDGenerator); 0 = crypto/rand
 	// (non-deterministic across runs).
 	Seed int64
-	// VerifyReciteEvery: ask the model to recite the first-line UUID
-	// window on EVERY request (default true), not just each instance's
-	// final request.
-	// uuidRegistry is the live marker set for --verify, shared
-	// by every poster in the run. Built at run start and populated as
-	// sessions are dispatched — there is no precompute phase; see
-	// replay_uuid_registry.go for why none is needed and what the registry's
-	// detection window is.
-	uuidRegistry *uuidRegistry
+	// graphs names the owner of a leaked id in a --verify run.
+	graphs *graphOwners
 	// VerifyContinueOnContamination keeps the run going after a leaked
 	// marker. Off by default: see the evaluator's contamination check.
 	VerifyContinueOnContamination bool
@@ -279,14 +266,14 @@ type AutoBenchmarkConfig struct {
 	// ReproNoTokenIDs (--repro-token-ids=false) stops the auto-repro asking
 	// OpenAI-compatible servers for per-token logprobs and token ids.
 	ReproNoTokenIDs bool
-	// DumpMissDir captures every presence-miss exchange (--verify only);
-	// DumpMissSubstitutedOnly narrows it to wrong-turn (substituted) misses.
+	// DumpMissDir captures every exchange with a wrong or missing id (--verify only);
+	// DumpMissSubstitutedOnly narrows it to those with a wrong one.
 	DumpMissDir             string
 	DumpMissSubstitutedOnly bool
 	dumper                  *requestDumper
 
 	// RunID is populated internally by RunAutoBenchmark at the start of each
-	// run. It's the UUID injected into every conversation's system prompt
+	// run. It's the stamp put into every conversation's system prompt
 	// (when ReplayNoStamp is false). Per-run scope — conversations that share
 	// a system prompt (e.g. hermes has only ~6 unique system prompts) will
 	// hit the server cache for that shared prefix within a single run.
@@ -476,13 +463,11 @@ type requestDataRecord struct {
 	ExpectedUUIDsRaw []string `json:"expected_uuids_raw,omitempty"`
 	FoundMask        []bool   `json:"found_mask,omitempty"`
 	LeakedUUIDsRaw   []string `json:"leaked_uuids_raw,omitempty"`
-	// Miss attribution (see classifyRecite); populated only on a miss.
-	MissSubstituted int `json:"miss_substituted,omitempty"`
-	MissAbsent      int `json:"miss_absent,omitempty"`
-	// UUIDRecoveredPerChannel: UUIDs intact in one channel but split in the
-	// merged response (see replayPoster.do).
-	UUIDRecoveredPerChannel int           `json:"uuid_recovered_per_channel,omitempty"`
-	StrayMarkers            []strayMarker `json:"stray_markers,omitempty"`
+	// Ids with another in their place, and ids with nothing; populated only on a
+	// miss.
+	MissSubstituted int           `json:"miss_substituted,omitempty"`
+	MissAbsent      int           `json:"miss_absent,omitempty"`
+	StrayMarkers    []strayMarker `json:"stray_markers,omitempty"`
 }
 
 // requestDataWriter writes requestDataRecord entries as JSONL, safe for concurrent use.
@@ -1378,18 +1363,16 @@ type autoState struct {
 	// feature is off — recordReplayRequest only touches these when
 	// metrics.ExpectedUUIDs is non-empty.
 	valReqs              atomic.Int64 // requests that carried >=1 expected UUID (i.e. validation ran)
-	valUUIDChecks        atomic.Int64 // total per-UUID presence checks made
-	valUUIDFound         atomic.Int64 // per-UUID presence checks that found the UUID
-	valExactMatchReqs    atomic.Int64 // requests whose first line was the exact ordered UUID list (output conformity)
-	valPresenceMissUUIDs atomic.Int64 // per-UUID PRESENCE_MISS count (expected UUID absent)
-	valCrossContamUUIDs  atomic.Int64 // per-UUID CROSS_CONTAMINATION count (other-conversation UUID present)
+	valUUIDChecks        atomic.Int64 // ids due
+	valUUIDFound         atomic.Int64 // ids due that were given
+	valExactMatchReqs    atomic.Int64 // requests answered without a mistake
+	valPresenceMissUUIDs atomic.Int64 // ids due that were not given
+	valByContext         graphByContext
+	valCrossContamUUIDs  atomic.Int64 // ids of other sessions in responses
 	valLeakCheckedReqs   atomic.Int64 // responses actually scanned for contamination — the denominator that zero belongs to
-	valBudgetShortReqs   atomic.Int64 // requests whose captured output budget could not carry one id, so presence was never asked
-	valMissSubstituted   atomic.Int64 // misses where the response carried another marker from this same prompt
-	valMissAbsent        atomic.Int64 // misses with no such evidence either way
-	valRecoveredPerChan  atomic.Int64 // UUIDs intact in one channel but split in the merged response
-	valEchoedTagsReqs    atomic.Int64 // responses that repeated turn names instead of guids — an ASK defect
-	valNoIDsReqs         atomic.Int64 // responses containing no guid at all — an ASK defect
+	valBudgetShortReqs   atomic.Int64 // requests whose output budget ends before the first id due, so nothing was scored
+	valMissSubstituted   atomic.Int64 // ids due that the response has another id in place of
+	valMissAbsent        atomic.Int64 // ids due that the response has nothing for
 	valGarbageReqs       atomic.Int64 // responses carrying decode-level corruption (U+FFFD, NUL, stray control chars)
 	valGarbagePostEOS    atomic.Int64 // a literal stop token precedes the corruption — ignore_eos continuation
 	valGarbageTail       atomic.Int64 // corruption runs to the end of the budget, no visible marker
@@ -1525,14 +1508,12 @@ type autoBenchmarkResult struct {
 	valUUIDFound             int64
 	valExactMatchReqs        int64
 	valPresenceMissUUIDs     int64
+	valByContext             []string // graphByContext.lines
 	valCrossContamUUIDs      int64
 	valLeakCheckedReqs       int64
 	valBudgetShortReqs       int64
 	valMissSubstituted       int64
 	valMissAbsent            int64
-	valRecoveredPerChan      int64
-	valEchoedTagsReqs        int64
-	valNoIDsReqs             int64
 	valGarbageReqs           int64
 	valGarbagePostEOS        int64
 	valGarbageTail           int64
@@ -1546,8 +1527,6 @@ type autoBenchmarkResult struct {
 	reproCap                 *reproCapture
 	reproEntries             []*reproEntry
 	repro                    *reproSummary
-	valWindowSessions        int
-	valWindowMarkers         int
 	valPresenceMissReqs      int64
 	valCrossContamReqs       int64
 }
@@ -1769,25 +1748,9 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 		fmt.Println(strings.Repeat("-", 62))
 		fmt.Println(" UUID validation (replay)")
 		fmt.Printf("   Requests validated                   : %d\n", res.valReqs)
-		// Two tests, mirroring the cache-coherency eval CLI's layout: UUID
-		// correctness (per-stamp presence, Contains anywhere in the response)
-		// and output conformity (first line is exactly the ordered,
-		// comma-joined UUID list — see firstLineConformity).
-		fmt.Printf("   UUID correctness (presence)          : %d/%d (%s)\n", res.valUUIDFound, res.valUUIDChecks, pctOf(res.valUUIDFound, res.valUUIDChecks))
-		fmt.Printf("   of which split only in merged text   : %d\n", res.valRecoveredPerChan)
-		fmt.Printf("   Output conformity (leads with list)  : %d/%d (%s)\n", res.valExactMatchReqs, res.valReqs, pctOf(res.valExactMatchReqs, res.valReqs))
-		fmt.Printf("   PRESENCE_MISS (expected UUID absent) : %d across %d requests\n", res.valPresenceMissUUIDs, res.valPresenceMissReqs)
-		// Attributed, because the raw count sums unrelated causes. A
-		// substitution proves the tagged content was there to read and the
-		// model picked the wrong tag; only the unattributed remainder is
-		// consistent with a loss, and even that shares its bucket with "the
-		// model declined to answer".
-		fmt.Printf("     wrong turn, from this prompt       : %d (content was present)\n", res.valMissSubstituted)
-		fmt.Printf("     no evidence either way             : %d\n", res.valMissAbsent)
-		// These two measure the ASK. Anything but near-zero and the presence
-		// ratio above is describing the instruction, not the fleet.
-		fmt.Printf("   Ask quality: responses echoing tags  : %d\n", res.valEchoedTagsReqs)
-		fmt.Printf("   Ask quality: responses with no ids   : %d\n", res.valNoIDsReqs)
+		for _, l := range res.valByContext {
+			fmt.Printf("   %s\n", l)
+		}
 		// A verify run keeps ignore_eos OFF (see forceVolume), so nothing here
 		// can be the one innocent thing garbage sometimes is: a model forced
 		// to keep generating past its own stop token. The classes say WHERE
@@ -1819,10 +1782,8 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 		// and a session that lost its context does not get it back.
 		fmt.Printf("   Instances with back-to-back garbage  : %d of %d that produced any\n",
 			res.valInstances.garbageRunInstances, res.valInstances.garbageInstances)
-		// "asked to recite" and not "scored": the denominator is the series that
-		// carried a marker the model was told to repeat, which is a population
-		// a reader cannot infer and is far smaller than the request count. A
-		// bare "scored" says neither what was measured nor over what.
+		// The denominator is the instances with a miss, a population a reader
+		// cannot infer and is far smaller than the request count.
 		fmt.Printf("   Instances never recovering a miss    : %d of %d that missed\n",
 			res.valInstances.missToEndInstances, res.valInstances.missInstances)
 		// Named, not just counted. The count says the fleet has the fault; these
@@ -1864,20 +1825,11 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 				}
 			}
 		}
-		// Both denominators, because they are different populations: presence
-		// is checked only where a recite was asked, contamination on every
-		// completed response. The window is printed with the count because a
-		// bare zero invites "no session ever saw another's content", and what
-		// was actually checked is "no session saw another's content among
-		// those live at the same moment" — markers stop being recognisable
-		// once every session holding them has finished.
-		// Printed even at zero: an absent line would leave a reader to assume
-		// every request was asked, and the excluded population is exactly what
-		// makes a presence ratio mean less than it appears to.
-		fmt.Printf("   Not asked (output budget too small)  : %d\n", res.valBudgetShortReqs)
+		// Different populations: ids are due only where the output budget has room
+		// for one, and every completed response is scanned for leaks.
+		fmt.Printf("   Not scored (output budget too small) : %d\n", res.valBudgetShortReqs)
 		fmt.Printf("   Responses scanned for leaks          : %d\n", res.valLeakCheckedReqs)
 		fmt.Printf("   CROSS_CONTAMINATION (other-conv)     : %d across %d requests\n", res.valCrossContamUUIDs, res.valCrossContamReqs)
-		fmt.Printf("   Detection window (peak concurrent)   : %d session(s), %d marker(s)\n", res.valWindowSessions, res.valWindowMarkers)
 		if dir, n, garbageOnly := cfg.dumper.Written(); dir != "" {
 			// Absolute, so the line is copy-pastable from any shell regardless
 			// of where the run was started.
@@ -2467,21 +2419,12 @@ func runSingleModelBenchmark(
 			pp.minOutputTokens = cfg.ReplayMinOutputTokens
 			pp.limitContext = cfg.LimitContext
 			pp.replayCharsPerToken = cfg.ReplayCharsPerToken
-			pp.replayTokenScale = cfg.replayScale.Scale
+			pp.replayTokenScale, pp.replayIDTokens = cfg.replayScale.Scale, cfg.replayScale.IDTokens
 			pp.systemFirst = cfg.ReplaySystemFirst
 			pp.forceVolume = cfg.forceVolume()
-			// UUID cache-coherency injection (--verify). Same
-			// global/read-only refs set on the per-instance poster in
-			// replay_router.go — every poster in the run, per-instance or
-			// pooled-per-endpoint, shares these identical slices/maps, so
-			// this poster (potentially shared across many concurrent
-			// sessions once picked by the router) can safely serve any
-			// session: the caller passes that session's own turn view into
-			// do()/dryDo() per request, so nothing session-specific is ever
-			// cached on the poster.
 			if cfg.Verify {
 				pp.uuidEnabled = true
-				pp.registry = cfg.uuidRegistry
+				pp.graphs = cfg.graphs
 				pp.continueOnContamination = cfg.VerifyContinueOnContamination
 			}
 			pp.dumper = cfg.dumper
@@ -2571,7 +2514,7 @@ func runSingleModelBenchmark(
 			go func() {
 				defer seriesWg.Done()
 				defer st.activeReplayWorkers.Add(-1)
-				runRouterReplaySeriesLoop(withSlot(benchCtx, seriesNum, isHot), cfg, st, rdw, st.routerReplay, replayPicker, fullDocs, updateSnap, workerGate)
+				runRouterReplaySeriesLoop(withSlot(benchCtx, seriesNum, isHot), cfg, st, rdw, st.routerReplay, replayPicker, updateSnap, workerGate)
 			}()
 			return
 		}
@@ -3463,14 +3406,12 @@ func runSingleModelBenchmark(
 	res.valUUIDFound = st.valUUIDFound.Load()
 	res.valExactMatchReqs = st.valExactMatchReqs.Load()
 	res.valPresenceMissUUIDs = st.valPresenceMissUUIDs.Load()
+	res.valByContext = st.valByContext.lines()
 	res.valCrossContamUUIDs = st.valCrossContamUUIDs.Load()
 	res.valLeakCheckedReqs = st.valLeakCheckedReqs.Load()
 	res.valBudgetShortReqs = st.valBudgetShortReqs.Load()
 	res.valMissSubstituted = st.valMissSubstituted.Load()
 	res.valMissAbsent = st.valMissAbsent.Load()
-	res.valRecoveredPerChan = st.valRecoveredPerChan.Load()
-	res.valEchoedTagsReqs = st.valEchoedTagsReqs.Load()
-	res.valNoIDsReqs = st.valNoIDsReqs.Load()
 	res.valGarbageReqs = st.valGarbageReqs.Load()
 	res.valGarbagePostEOS = st.valGarbagePostEOS.Load()
 	res.valGarbageTail = st.valGarbageTail.Load()
@@ -3482,9 +3423,6 @@ func runSingleModelBenchmark(
 	res.retired = st.retired.load()
 	res.replayScale = cfg.replayScale
 	res.reproCap, res.reproEntries = st.repro, st.repro.finalize()
-	if cfg.uuidRegistry != nil {
-		_, res.valWindowMarkers, res.valWindowSessions = cfg.uuidRegistry.Stats()
-	}
 	res.valPresenceMissReqs = st.valPresenceMissReqs.Load()
 	res.valCrossContamReqs = st.valCrossContamReqs.Load()
 
@@ -3786,14 +3724,6 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 				"--replay-reuse-sessions=false to stop at the end of the corpus.\n")
 		}
 
-		// One registry for the whole run, built before any per-model
-		// goroutine spawns so every model shares the identical live marker
-		// set (same sharing rationale as replayConversations above).
-		//
-		// Nothing is precomputed. A session's markers are derived from the
-		// block hashes it already carries, when it is dispatched — see
-		// replay_uuid_registry.go for why the corpus-wide pass this replaced
-		// was answering a question the scoring no longer asks.
 		// --dump-dir wins where both apply: it is the wider capture, and it
 		// already contains every exchange the garbage-only one would have
 		// taken (each .meta.json carries the verdict, so they stay findable).
@@ -3812,7 +3742,7 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 			}
 			d.onlySubstituted = cfg.DumpMissSubstitutedOnly
 			cfg.dumper = d
-			fmt.Printf("Dumping presence-miss exchanges to %s (limit %d, substituted-only=%v; garbage exchanges included)\n",
+			fmt.Printf("Dumping exchanges with a wrong or missing id to %s (limit %d, substituted-only=%v; garbage exchanges included)\n",
 				cfg.DumpMissDir, cfg.DumpLimit, cfg.DumpMissSubstitutedOnly)
 		case cfg.Verify && cfg.DumpGarbage:
 			// On by default, because a corrupt response is the one verdict
@@ -3830,10 +3760,8 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 			}
 		}
 		if cfg.Verify {
-			cfg.uuidRegistry = newUUIDRegistry()
-			// The seed is not repeated here: it is printed once with the run
-			// stamp it produced, and markers derive from that stamp.
-			fmt.Println("Coherency verification enabled: markers derived per block hash, recited on every request")
+			cfg.graphs = newGraphOwners()
+			fmt.Println("Coherency verification enabled: every response is compared with its query's known answer")
 		}
 	}
 
@@ -3847,7 +3775,7 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 	scales := make([]replaySizingResolution, len(models))
 	if cfg.RouterReplayFile != "" {
 		var err error
-		scales, err = calibrateModels(ctx, cfg, models, fullDocs)
+		scales, err = calibrateModels(ctx, cfg, models)
 		if err != nil {
 			return err
 		}
@@ -4018,8 +3946,8 @@ func maxInt(a, b int) int {
 // to throughput. --verify turns it OFF, because forcing generation past the
 // stop token pads every response with degenerate text — the babble, the
 // guid-shaped invention, the repeated stop attempts — which is exactly the
-// noise a coherency check exists to notice, not to manufacture. The built-in
-// per-request length ask holds ~90% output volume conformity in that mode.
+// noise a coherency check exists to notice, not to manufacture. The query,
+// whose answer takes about max_tokens, holds the output volume in that mode.
 // --verify-force-eos overrides for verify runs where deterministic volume
 // matters more than genuine output.
 func (cfg *AutoBenchmarkConfig) forceVolume() bool {

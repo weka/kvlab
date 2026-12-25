@@ -72,8 +72,8 @@ func TestNoStreamForcesOneAnswerOnTheWire(t *testing.T) {
 				Stream: tc.recStream, OutputTokens: 100,
 				Messages: []RouterReplayMessage{userText("a", 40)},
 			}
-			m := p.do(context.Background(), req, "docs ", 1, "s1", "i1", 1,
-				&autoState{stream: newCompletionStream(200)}, nil)
+			m := p.do(context.Background(), req, 1, "s1", "i1", 1,
+				&autoState{stream: newCompletionStream(200)})
 			if m.Error != nil {
 				t.Fatalf("request failed: %v", m.Error)
 			}

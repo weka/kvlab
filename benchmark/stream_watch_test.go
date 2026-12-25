@@ -87,8 +87,8 @@ func runWatched(t *testing.T, s slowServer, global, ttft, idle time.Duration) Re
 	defer stop()
 	ctx, cancel := withRequestDeadlines(context.Background(), global, ttft, idle)
 	defer cancel()
-	return p.do(ctx, minReplayReq(true), strings.Repeat("x", 300), 1, "s1", "i1", 1,
-		&autoState{stream: newCompletionStream(200)}, nil)
+	return p.do(ctx, minReplayReq(true), 1, "s1", "i1", 1,
+		&autoState{stream: newCompletionStream(200)})
 }
 
 func TestRequestDeadlines(t *testing.T) {
@@ -133,7 +133,7 @@ func TestRequestDeadlinesSkipPlainResponses(t *testing.T) {
 	}
 	ctx, cancel := withRequestDeadlines(context.Background(), time.Minute, 100*time.Millisecond, 100*time.Millisecond)
 	defer cancel()
-	m := p.do(ctx, minReplayReq(false), strings.Repeat("x", 300), 1, "s1", "i1", 1, &autoState{stream: newCompletionStream(200)}, nil)
+	m := p.do(ctx, minReplayReq(false), 1, "s1", "i1", 1, &autoState{stream: newCompletionStream(200)})
 	if m.Error != nil {
 		t.Errorf("plain response failed: %v", m.Error)
 	}

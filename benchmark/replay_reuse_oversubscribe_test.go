@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -167,8 +166,7 @@ func runOversubscribed(t *testing.T, sessions, slots int, reuse bool) (*blocking
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runRouterReplaySeriesLoop(ctx, cfg, st, nil, stream, endpointPicker{},
-				strings.Repeat("reuse-docs ", 100), func(*autoState) {}, st.gate)
+			runRouterReplaySeriesLoop(ctx, cfg, st, nil, stream, endpointPicker{}, func(*autoState) {}, st.gate)
 		}()
 	}
 
@@ -411,8 +409,7 @@ func TestReplayRequestsCarryTheirSessionRun(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runRouterReplaySeriesLoop(withSlot(ctx, slot, slot == 1), cfg, st, nil, stream, endpointPicker{},
-				strings.Repeat("reuse-docs ", 100), func(*autoState) {}, st.gate)
+			runRouterReplaySeriesLoop(withSlot(ctx, slot, slot == 1), cfg, st, nil, stream, endpointPicker{}, func(*autoState) {}, st.gate)
 		}()
 	}
 	bf.settle(slots, 15*time.Second)

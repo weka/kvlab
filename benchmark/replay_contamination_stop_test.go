@@ -42,14 +42,10 @@ func captureStderr(t *testing.T, fn func()) string {
 // stop. The eleven-hour run that motivated this saw one event in 65771
 // responses, and its entire trace was the digit 1 in the final summary.
 func TestContaminationStopsTheRunWithForensics(t *testing.T) {
-	const stamp = "contam-run"
-	other := buildSessionUUIDs(RouterReplaySession{
-		SessionID: "victim-session",
-		Instances: []RouterReplayInstance{{
-			Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{userText("their-turn", 40)}}},
-		}},
-	}, stamp)
-	foreign := other.uuids[0]
+	mineReq := RouterReplayRequest{OutputTokens: 400, Messages: []RouterReplayMessage{userText("my-turn", 4000)}}
+	victim, theirs := newGraphSession(), RouterReplayRequest{OutputTokens: 400, Messages: []RouterReplayMessage{userText("their-turn", 4000)}}
+	victimPrompt := victim.prompt(theirs, "", replaySizing{}, 400)
+	foreign := victimPrompt.ids()[5]
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -61,28 +57,18 @@ func TestContaminationStopsTheRunWithForensics(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	mineSess := RouterReplaySession{
-		SessionID: "probe-session",
-		fileIdx:   335,
-		Instances: []RouterReplayInstance{{
-			Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{userText("my-turn", 40)}}},
-		}},
-	}
-	mine := buildSessionUUIDs(mineSess, stamp)
-
 	run := func(continueOn bool) (*autoState, string) {
-		reg := newUUIDRegistry()
-		reg.Acquire(other.uuids, uuidHolder{Series: 7, SessionID: "victim-session", FileIdx: 260})
-		reg.Acquire(mine.uuids, uuidHolder{Series: 12, SessionID: "probe-session", FileIdx: 335})
-		p := newContamTestPoster(t, ts.URL, reg, continueOn)
+		owners, mine := newGraphOwners(), newGraphSession()
+		owners.add(victim, uuidHolder{Series: 7, SessionID: "victim-session", FileIdx: 260})
+		owners.add(mine, uuidHolder{Series: 12, SessionID: "probe-session", FileIdx: 335})
+		victim.claimed = map[uint64]bool{}
+		owners.claim(victim, victimPrompt.blocks)
+		p := newContamTestPoster(t, ts.URL, owners, continueOn)
 		st := &autoState{stream: newCompletionStream(200)}
-		req := RouterReplayRequest{
-			Stream: false, OutputTokens: 400,
-			Messages: []RouterReplayMessage{userText("my-turn", 40)},
-		}
+		req := mineReq
+		req.graph = mine
 		out := captureStderr(t, func() {
-			m := p.do(context.Background(), req, strings.Repeat("docs ", 60), 1,
-				"probe-session", "i1", 12, st, mine)
+			m := p.do(context.Background(), req, 1, "probe-session", "i1", 12, st)
 			if m.Error != nil {
 				t.Fatalf("request failed: %v", m.Error)
 			}
@@ -132,52 +118,42 @@ func TestContaminationStopsTheRunWithForensics(t *testing.T) {
 // line with the kind counts and the bytes in context, so the detector can be
 // tuned against what it actually fires on rather than a total in the summary.
 func TestGarbagePrintsAsItHappens(t *testing.T) {
-	const stamp = "garbage-run"
-	su := buildSessionUUIDs(RouterReplaySession{
-		SessionID: "s",
-		Instances: []RouterReplayInstance{{
-			Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{userText("turn-a", 40)}}},
-		}},
-	}, stamp)
-
+	req := RouterReplayRequest{OutputTokens: 100, Messages: []RouterReplayMessage{userText("turn-a", 4000)}}
+	answer := soloPrompt(req).answerText
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
 		fmt.Fprintf(w, `{"id":"c","object":"chat.completion","model":"m",
 			"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],
 			"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`,
-			su.uuids[0]+" is the id; the whale \ufffd\ufffd surfaced")
+			answer+"\nthe whale \ufffd\ufffd surfaced")
 	}))
 	defer ts.Close()
 
-	reg := newUUIDRegistry()
-	reg.Acquire(su.uuids, uuidHolder{Series: 1})
-	p := newContamTestPoster(t, ts.URL, reg, false)
+	p := newContamTestPoster(t, ts.URL, newGraphOwners(), false)
 	st := &autoState{stream: newCompletionStream(200)}
-	req := RouterReplayRequest{
-		Stream: false, OutputTokens: 400,
-		Messages: []RouterReplayMessage{userText("turn-a", 40)},
-	}
+	due := 0
 	out := captureStderr(t, func() {
-		m := p.do(context.Background(), req, strings.Repeat("docs ", 60), 3, "s", "i1", 1, st, su)
+		m := p.do(context.Background(), req, 3, "s", "i1", 1, st)
 		if !m.ResponseGarbage {
 			t.Fatal("a response carrying U+FFFD was not flagged as garbage")
 		}
+		due = len(m.ExpectedUUIDs)
 	})
 	for _, want := range []string{"GARBAGE", "2\u00d7U+FFFD", "turn=3", "whale",
 		// The situating fields: did the answer arrive before the noise, and
 		// what does the noise look like relative to the response's end.
-		"guids-before-garbage=1/1", "clean-after=", "verdict:"} {
+		fmt.Sprintf("guids-before-garbage=%d/%d", due, due), "clean-after=", "verdict:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("garbage line is missing %q:\n%s", want, out)
 		}
 	}
-	if st.contaminationStop.Load() {
-		t.Error("garbage armed the contamination stop; it is a signal to read, not a leak")
+	if due == 0 || st.contaminationStop.Load() {
+		t.Error("garbage armed the contamination stop, or nothing was due; it is a signal to read, not a leak")
 	}
 }
 
-func newContamTestPoster(t *testing.T, url string, reg *uuidRegistry, continueOn bool) *replayPoster {
+func newContamTestPoster(t *testing.T, url string, owners *graphOwners, continueOn bool) *replayPoster {
 	t.Helper()
 	p, err := newReplayPoster(fmt.Sprintf("dynamic/%s,type=openai,model=m", url),
 		llm.APIKeys{OpenAI: "sk-test"}, "", "", false, 0, 0, 0, nil, nil)
@@ -185,7 +161,7 @@ func newContamTestPoster(t *testing.T, url string, reg *uuidRegistry, continueOn
 		t.Fatalf("newReplayPoster: %v", err)
 	}
 	p.uuidEnabled = true
-	p.registry = reg
+	p.graphs = owners
 	p.continueOnContamination = continueOn
 	return p
 }

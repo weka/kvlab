@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -66,7 +66,6 @@ func TestReplayEndpointResolution(t *testing.T) {
 			{Role: "user", Hash: "h1", Bytes: 40, BlockTypes: []string{"text"}},
 		},
 	}
-	docs := strings.Repeat("x", 400)
 	keys := llm.APIKeys{OpenAI: "sk-test"}
 	newState := func() *autoState { return &autoState{stream: newCompletionStream(200)} }
 	mustPoster := func(t *testing.T, spec string) *replayPoster {
@@ -82,7 +81,7 @@ func TestReplayEndpointResolution(t *testing.T) {
 		ts, seen := newVLLMStyleServer()
 		defer ts.Close()
 		p := mustPoster(t, fmt.Sprintf("dynamic/%s,type=openai_vllm,model=m", ts.URL))
-		if m := p.do(context.Background(), minimalReq, docs, 1, "s", "i", 1, newState(), nil); m.Error != nil {
+		if m := p.do(context.Background(), minimalReq, 1, "s", "i", 1, newState()); m.Error != nil {
 			t.Fatalf("first request: %v", m.Error)
 		}
 		got := seen()
@@ -93,7 +92,7 @@ func TestReplayEndpointResolution(t *testing.T) {
 			t.Errorf("latch = %q fellBack=%v, want fallback latched", p.epResolved, p.epFellBack)
 		}
 		// Latched: the second request goes straight to /v1, one wire call.
-		if m := p.do(context.Background(), minimalReq, docs, 2, "s", "i", 1, newState(), nil); m.Error != nil {
+		if m := p.do(context.Background(), minimalReq, 2, "s", "i", 1, newState()); m.Error != nil {
 			t.Fatalf("second request: %v", m.Error)
 		}
 		if got = seen(); len(got) != 3 || got[2] != "/v1/chat/completions" {
@@ -105,7 +104,7 @@ func TestReplayEndpointResolution(t *testing.T) {
 		ts, seen := newVLLMStyleServer()
 		defer ts.Close()
 		p := mustPoster(t, fmt.Sprintf("dynamic/%s/v1,type=openai_vllm,model=m", ts.URL))
-		if m := p.do(context.Background(), minimalReq, docs, 1, "s", "i", 1, newState(), nil); m.Error != nil {
+		if m := p.do(context.Background(), minimalReq, 1, "s", "i", 1, newState()); m.Error != nil {
 			t.Fatalf("request: %v", m.Error)
 		}
 		got := seen()
@@ -128,7 +127,7 @@ func TestReplayEndpointResolution(t *testing.T) {
 		}))
 		defer ts.Close()
 		p := mustPoster(t, fmt.Sprintf("dynamic/%s,type=openai_vllm,model=m", ts.URL))
-		m := p.do(context.Background(), minimalReq, docs, 1, "s", "i", 1, newState(), nil)
+		m := p.do(context.Background(), minimalReq, 1, "s", "i", 1, newState())
 		if m.Error == nil || !strings.Contains(m.Error.Error(), "status 500") {
 			t.Fatalf("expected status-500 error, got %v", m.Error)
 		}
@@ -162,7 +161,7 @@ func TestReplayEndpointResolution(t *testing.T) {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				m := p.do(context.Background(), minimalReq, docs, 1, "s", fmt.Sprintf("i%d", i), 1, newState(), nil)
+				m := p.do(context.Background(), minimalReq, 1, "s", fmt.Sprintf("i%d", i), 1, newState())
 				errs[i] = m.Error
 			}(i)
 		}
@@ -178,7 +177,7 @@ func TestReplayEndpointResolution(t *testing.T) {
 		// Duplicate probes during the race are allowed; once latched, a new
 		// request adds exactly one wire call.
 		before := len(seen())
-		if m := p.do(context.Background(), minimalReq, docs, 2, "s", "i", 1, newState(), nil); m.Error != nil {
+		if m := p.do(context.Background(), minimalReq, 2, "s", "i", 1, newState()); m.Error != nil {
 			t.Fatalf("post-latch request: %v", m.Error)
 		}
 		after := seen()
@@ -310,11 +309,6 @@ func TestNewReplayPoster_OpenAI(t *testing.T) {
 // SSE chat/completions protocol and verifies that the poster correctly
 // builds the request body, sends it, and parses the response.
 func TestOpenAIReplayEndToEnd(t *testing.T) {
-	docs := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	if len(docs) < 200 {
-		t.Fatalf("docs too short: %d bytes", len(docs))
-	}
-
 	// Track what was received so we can verify the translation.
 	var receivedBody map[string]interface{}
 	var receivedPath string
@@ -411,7 +405,7 @@ func TestOpenAIReplayEndToEnd(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	metrics := p.do(ctx, req, docs, 1, "session-1", "instance-1", 1, st, nil)
+	metrics := p.do(ctx, req, 1, "session-1", "instance-1", 1, st)
 
 	// Verify no error.
 	if metrics.Error != nil {
@@ -526,7 +520,7 @@ func TestOpenAISGLangReplaySetsReturnCachedTokensDetails(t *testing.T) {
 		},
 	}
 	st := &autoState{stream: newCompletionStream(200)}
-	metrics := p.do(context.Background(), req, strings.Repeat("x", 300), 1, "session-1", "instance-1", 1, st, nil)
+	metrics := p.do(context.Background(), req, 1, "session-1", "instance-1", 1, st)
 	if metrics.Error != nil {
 		t.Fatalf("unexpected error: %v", metrics.Error)
 	}
@@ -538,79 +532,10 @@ func TestOpenAISGLangReplaySetsReturnCachedTokensDetails(t *testing.T) {
 	}
 }
 
-// TestOpenAIReplayToolTranslation verifies that assistant messages with
-// tool_use blocks are translated into proper OpenAI tool_calls (not flattened).
-func TestOpenAIReplayToolTranslation(t *testing.T) {
-	docs := strings.Repeat("x", 300)
-	req := RouterReplayRequest{
-		Stream:       true,
-		OutputTokens: 100,
-		Messages: []RouterReplayMessage{
-			{
-				Role:       "assistant",
-				Hash:       "toolmsg",
-				Bytes:      80,
-				BlockTypes: []string{"text", "tool_use"},
-				ToolUseIDs: []string{"toolu_001"},
-			},
-		},
-	}
-
-	body, _, err := buildOpenAIChatCompletionsBody(req, docs, "test-model", "", 0, 0, false, replaySizing{}, nil, "", "", false)
-	if err != nil {
-		t.Fatalf("buildOpenAIChatCompletionsBody: %v", err)
-	}
-
-	var parsed map[string]interface{}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	messages := parsed["messages"].([]interface{})
-	// +2: the keep-generating system instruction is prepended, and the
-	// per-request length ask rides in the tail (this fixture's budget clears
-	// the 16-token floor).
-	if len(messages) != 3 {
-		t.Fatalf("expected 3 messages (instruction + assistant + length tail), got %d", len(messages))
-	}
-	msg := messages[1].(map[string]interface{})
-	if msg["role"] != "assistant" {
-		t.Errorf("role = %q, want assistant", msg["role"])
-	}
-	// tool_calls must be present and properly structured.
-	toolCallsRaw, ok := msg["tool_calls"]
-	if !ok {
-		t.Fatal("assistant message missing tool_calls")
-	}
-	toolCalls, ok := toolCallsRaw.([]interface{})
-	if !ok || len(toolCalls) == 0 {
-		t.Fatal("tool_calls is empty or wrong type")
-	}
-	tc := toolCalls[0].(map[string]interface{})
-	if tc["id"] != "toolu_001" {
-		t.Errorf("tool_call id = %v, want toolu_001", tc["id"])
-	}
-	if tc["type"] != "function" {
-		t.Errorf("tool_call type = %v, want function", tc["type"])
-	}
-	fn, _ := tc["function"].(map[string]interface{})
-	if fn["name"] == "" {
-		t.Error("function.name is empty")
-	}
-	// Content must not contain the old placeholder text.
-	content, _ := msg["content"].(string)
-	if strings.Contains(content, "[tool_use") {
-		t.Errorf("content still contains placeholder: %s", content)
-	}
-	t.Logf("tool_call id=%v name=%v arguments=%v", tc["id"], fn["name"], fn["arguments"])
-}
-
 // TestOpenAIBodyBuilderExtra verifies edge cases of the OpenAI body builder:
 // zero-length system blocks (just runID stamp), non-streaming mode (no
 // stream_options), and missing messages.
 func TestOpenAIBodyBuilderExtra(t *testing.T) {
-	docs := strings.Repeat("x", 300)
-
 	t.Run("runID stamp prepended", func(t *testing.T) {
 		req := RouterReplayRequest{
 			Stream:       true,
@@ -619,17 +544,10 @@ func TestOpenAIBodyBuilderExtra(t *testing.T) {
 				{Role: "user", Hash: "h1", Bytes: 50, BlockTypes: []string{"text"}},
 			},
 		}
-		body, _, err := buildOpenAIChatCompletionsBody(req, docs, "test-model", "run-42", 0, 0, false, replaySizing{}, nil, "", "", false)
-		if err != nil {
-			t.Fatalf("build: %v", err)
-		}
-		var parsed map[string]interface{}
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
+		parsed := wireBody(t, req, "openai", "run-42")
 		msgs := parsed["messages"].([]interface{})
-		if len(msgs) != 3 {
-			t.Fatalf("expected 3 messages (stamp + user + length instruction), got %d", len(msgs))
+		if len(msgs) != 2 {
+			t.Fatalf("expected 2 messages (stamp and instruction, user), got %d", len(msgs))
 		}
 		msg0 := msgs[0].(map[string]interface{})
 		if msg0["role"] != "system" {
@@ -648,14 +566,7 @@ func TestOpenAIBodyBuilderExtra(t *testing.T) {
 				{Role: "user", Hash: "h1", Bytes: 50, BlockTypes: []string{"text"}},
 			},
 		}
-		body, _, err := buildOpenAIChatCompletionsBody(req, docs, "test-model", "", 0, 0, false, replaySizing{}, nil, "", "", false)
-		if err != nil {
-			t.Fatalf("build: %v", err)
-		}
-		var parsed map[string]interface{}
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
+		parsed := wireBody(t, req, "openai", "")
 		if _, exists := parsed["stream_options"]; exists {
 			t.Error("stream_options present in non-streaming request")
 		}
@@ -676,12 +587,7 @@ func TestOpenAIBodyBuilderExtra(t *testing.T) {
 				{Role: "user", Hash: "h1", Bytes: 50, BlockTypes: []string{"text"}},
 			},
 		}
-		body, _, err := buildOpenAIChatCompletionsBody(req, docs, "test-model", "", 0, 0, false, replaySizing{}, nil, "", "", false)
-		if err != nil {
-			t.Fatalf("build: %v", err)
-		}
-		var parsed map[string]interface{}
-		json.Unmarshal(body, &parsed)
+		parsed := wireBody(t, req, "openai", "")
 		if tVal, ok := parsed["temperature"].(float64); !ok || tVal != 0.7 {
 			t.Errorf("temperature = %v, want 0.7", parsed["temperature"])
 		}
@@ -702,17 +608,10 @@ func TestOpenAIBodyBuilderExtra(t *testing.T) {
 			Stream:       true,
 			OutputTokens: 100,
 		}
-		body, _, err := buildOpenAIChatCompletionsBody(req, docs, "test-model", "", 0, 0, false, replaySizing{}, nil, "", "", false)
-		if err != nil {
-			t.Fatalf("build: %v", err)
-		}
-		var parsed map[string]interface{}
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
+		parsed := wireBody(t, req, "openai", "")
 		msgs := parsed["messages"].([]interface{})
-		if len(msgs) != 1 {
-			t.Errorf("expected 1 message (the length instruction), got %d", len(msgs))
+		if len(msgs) != 2 {
+			t.Errorf("expected 2 messages (the instruction and the query), got %d", len(msgs))
 		}
 	})
 }
@@ -720,7 +619,6 @@ func TestOpenAIBodyBuilderExtra(t *testing.T) {
 // TestOpenAINonStreamingEndToEnd verifies the non-streaming (plain JSON) response
 // parsing path through the full HTTP round-trip.
 func TestOpenAINonStreamingEndToEnd(t *testing.T) {
-	docs := strings.Repeat("x", 300)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -752,7 +650,7 @@ func TestOpenAINonStreamingEndToEnd(t *testing.T) {
 	}
 
 	st := &autoState{stream: newCompletionStream(200)}
-	metrics := p.do(context.Background(), req, docs, 1, "s1", "i1", 1, st, nil)
+	metrics := p.do(context.Background(), req, 1, "s1", "i1", 1, st)
 
 	if metrics.Error != nil {
 		t.Fatalf("unexpected error: %v", metrics.Error)
@@ -774,7 +672,6 @@ func TestOpenAINonStreamingEndToEnd(t *testing.T) {
 
 // TestOpenAIErrorResponse verifies that server errors are propagated correctly.
 func TestOpenAIErrorResponse(t *testing.T) {
-	docs := strings.Repeat("x", 300)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)
@@ -798,7 +695,7 @@ func TestOpenAIErrorResponse(t *testing.T) {
 	}
 
 	st := &autoState{stream: newCompletionStream(200)}
-	metrics := p.do(context.Background(), req, docs, 1, "s1", "i1", 1, st, nil)
+	metrics := p.do(context.Background(), req, 1, "s1", "i1", 1, st)
 
 	if metrics.Error == nil {
 		t.Fatal("expected error for 500 response, got nil")
@@ -811,7 +708,6 @@ func TestOpenAIErrorResponse(t *testing.T) {
 // TestOpenAISSEWithoutUsage verifies that servers that omit the usage field
 // (like sglang sometimes does) don't crash the parser.
 func TestOpenAISSEWithoutUsage(t *testing.T) {
-	docs := strings.Repeat("x", 300)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -840,7 +736,7 @@ func TestOpenAISSEWithoutUsage(t *testing.T) {
 	}
 
 	st := &autoState{stream: newCompletionStream(200)}
-	metrics := p.do(context.Background(), req, docs, 1, "s1", "i1", 1, st, nil)
+	metrics := p.do(context.Background(), req, 1, "s1", "i1", 1, st)
 
 	if metrics.Error != nil {
 		// "empty response from model" is acceptable for no-usage streams.
@@ -1048,45 +944,26 @@ func TestConsumePlainMergesThinking(t *testing.T) {
 }
 
 // TestCrossContaminationDetectedEndToEnd drives a real response through do()
-// from a server that deliberately leaks — the client-side check is exercised
-// as wiring, not as a function call.
+// from a server that deliberately leaks: the check is exercised as wiring, where
+// a leaking engine would put the id, not as a function call.
 //
-// The scanner itself is covered in replay_router_uuid_test.go, but a passing
-// scanner proves nothing about whether a response arriving through do() is
-// ever handed to it. Both halves of this repo's worst instrumentation bugs
-// have been well-tested leaves reached by untested wiring, so the assertion
-// here is on RequestMetrics coming back out of do(), with the leak
-// manufactured upstream where a leaking engine would put it.
-//
-// Session 2 is the caller. The server plants session 1's marker in the
-// response body, which is exactly what a KV/scheduling leak looks like from
-// the client: content the request never sent.
+// Session 2 is the caller. The server plants an id of session 1 in the response
+// body, which is what a KV or scheduling leak looks like from the client:
+// content the request never sent.
 func TestCrossContaminationDetectedEndToEnd(t *testing.T) {
-	docs := strings.Repeat("contamination-docs ", 100)
-
-	const stamp = "run-stamp-A"
-	// Two sessions with disjoint content, plus one block they genuinely
-	// share — the case that used to require a corpus-wide pass to recognise.
-	mine := buildSessionUUIDs(RouterReplaySession{Instances: []RouterReplayInstance{{
-		Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{
-			userText("s2-own", 40), userText("both-carry", 40),
-		}}},
-	}}}, stamp)
-	theirs := buildSessionUUIDs(RouterReplaySession{Instances: []RouterReplayInstance{{
-		Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{
-			userText("s1-own", 40), userText("both-carry", 40),
-		}}},
-	}}}, stamp)
-
-	foreign := theirs.uuids[theirs.hashToTurn["s1-own"]]
-	own := mine.uuids[mine.hashToTurn["s2-own"]]
-	shared := mine.uuids[mine.hashToTurn["both-carry"]]
-	if shared != theirs.uuids[theirs.hashToTurn["both-carry"]] {
-		t.Fatal("fixture is wrong: the shared block must derive the same marker in both sessions")
+	// The sessions share their first message and differ in the second.
+	request := func(own string) RouterReplayRequest {
+		return RouterReplayRequest{OutputTokens: 100, Messages: []RouterReplayMessage{userText("both-carry", 4000), userText(own, 4000)}}
+	}
+	last := func(p *graphPrompt) string { ids := p.ids(); return ids[len(ids)-1] }
+	theirSession := newGraphSession()
+	theirs, mine := theirSession.prompt(request("s1-own"), "", replaySizing{}, 100), soloPrompt(request("s2-own"))
+	shared := mine.ids()[5]
+	if shared != theirs.ids()[5] || last(mine) == last(theirs) {
+		t.Fatal("fixture is wrong: the first message must give both sessions the same ids, the second must not")
 	}
 
-	// What the server echoes back, set per subtest.
-	var plant string
+	var plant string // what the server puts into its reply, set per subtest
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
@@ -1096,124 +973,53 @@ func TestCrossContaminationDetectedEndToEnd(t *testing.T) {
 			"model": "test-model",
 			"choices": [{"index": 0, "message": {"role": "assistant", "content": %q}, "finish_reason": "stop"}],
 			"usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35}
-		}`, "recalling: "+plant)
+		}`, plant)
 	}))
 	defer ts.Close()
 
-	newPoster := func(t *testing.T) *replayPoster {
-		t.Helper()
-		modelSpec := fmt.Sprintf("dynamic/%s,type=openai,model=test-model", ts.URL)
-		p, err := newReplayPoster(modelSpec, llm.APIKeys{OpenAI: "sk-test"}, "", "", false, 0, 0, 0, nil, nil)
-		if err != nil {
-			t.Fatalf("newReplayPoster: %v", err)
-		}
-		p.uuidEnabled = true
-		p.registry = newUUIDRegistry()
-		// Both sessions live, exactly as two concurrent series would be.
-		p.registry.Acquire(theirs.uuids, uuidHolder{Series: 1})
-		p.registry.Acquire(mine.uuids, uuidHolder{Series: 2})
-		return p
+	short := request("s2-own")
+	short.OutputTokens = 5 // the reply uses the budget up before the first ancestor
+	for _, c := range []struct {
+		name, plant string
+		req         RouterReplayRequest
+		leaks, due  bool
+	}{
+		{"an id of another session", "recalling: " + last(theirs), request("s2-own"), true, true},
+		{"an id of its own", "recalling: " + last(mine), request("s2-own"), false, true},
+		{"an id both sessions sent", "recalling: " + shared, request("s2-own"), false, true},
+		{"a reply too short to be due an id", last(theirs), short, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plant = c.plant
+			p, err := newReplayPoster(fmt.Sprintf("dynamic/%s,type=openai,model=test-model", ts.URL), llm.APIKeys{OpenAI: "sk-test"}, "", "", false, 0, 0, 0, nil, nil)
+			if err != nil {
+				t.Fatalf("newReplayPoster: %v", err)
+			}
+			p.uuidEnabled, p.graphs = true, newGraphOwners()
+			m := p.do(context.Background(), c.req, 1, "s2", "i1", 2, &autoState{stream: newCompletionStream(200)})
+			if m.Error != nil {
+				t.Fatalf("unexpected error: %v", m.Error)
+			}
+			if !m.LeakChecked {
+				t.Fatal("the response was never scanned")
+			}
+			if (len(m.LeakedUUIDs) == 1 && m.LeakedUUIDs[0] == last(theirs)) != c.leaks || !c.leaks && len(m.LeakedUUIDs) != 0 {
+				t.Errorf("LeakedUUIDs = %v, want a leak: %v", m.LeakedUUIDs, c.leaks)
+			}
+			if (len(m.ExpectedUUIDs) > 0) != c.due {
+				t.Errorf("%d ids due, want some: %v", len(m.ExpectedUUIDs), c.due)
+			}
+		})
 	}
-
-	// The caller's request carries both of ITS blocks and nothing of the
-	// other session's.
-	req := RouterReplayRequest{
-		Stream:       false,
-		OutputTokens: 100,
-		Messages: []RouterReplayMessage{
-			userText("s2-own", 40), userText("both-carry", 40),
-		},
-	}
-
-	t.Run("foreign marker is reported as contamination", func(t *testing.T) {
-		plant = foreign
-		p := newPoster(t)
-		m := p.do(context.Background(), req, docs, 1, "s2", "i1", 2,
-			&autoState{stream: newCompletionStream(200)}, mine)
-		if m.Error != nil {
-			t.Fatalf("unexpected error: %v", m.Error)
-		}
-		if len(m.LeakedUUIDs) != 1 {
-			t.Fatalf("LeakedUUIDs = %v, want exactly one entry: the server returned a marker this "+
-				"request never sent and the client did not notice", m.LeakedUUIDs)
-		}
-		if !strings.Contains(m.LeakedUUIDs[0], foreign) || !strings.Contains(m.LeakedUUIDs[0], "series=1") {
-			t.Errorf("LeakedUUIDs[0] = %q, want %s attributed to series=1", m.LeakedUUIDs[0], foreign)
-		}
-	})
-
-	t.Run("own marker is not contamination", func(t *testing.T) {
-		// Negative control. Without it the test above could pass on a scanner
-		// that flags every UUID it sees.
-		plant = own
-		p := newPoster(t)
-		m := p.do(context.Background(), req, docs, 1, "s2", "i1", 2,
-			&autoState{stream: newCompletionStream(200)}, mine)
-		if len(m.LeakedUUIDs) != 0 {
-			t.Errorf("LeakedUUIDs = %v, want empty: the response recited the caller's own marker", m.LeakedUUIDs)
-		}
-	})
-
-	t.Run("request carrying no marker of its own is still leak-checked", func(t *testing.T) {
-		// The coverage gap this closes: buildInjection returns nil when no
-		// qualifying user turn is visible, and scoring used to sit entirely
-		// behind that. 18% of a measured run went unchecked, and the zero it
-		// produced read as if it had covered everything. With no markers of
-		// its own, own is empty and any live marker in the response is
-		// unambiguously another session's — the cleanest signal there is.
-		plant = foreign
-		p := newPoster(t)
-		bare := RouterReplayRequest{
-			Stream:       false,
-			OutputTokens: 100,
-			Messages:     []RouterReplayMessage{assistantText("no-qualifying-turn", 40)},
-		}
-		m := p.do(context.Background(), bare, docs, 1, "s2", "i1", 2,
-			&autoState{stream: newCompletionStream(200)}, mine)
-		if !m.LeakChecked {
-			t.Fatal("LeakChecked = false: a response with no markers in its own prompt was never scanned")
-		}
-		if len(m.ExpectedUUIDs) != 0 {
-			t.Errorf("ExpectedUUIDs = %v, want empty: nothing was asked to be recited", m.ExpectedUUIDs)
-		}
-		if len(m.LeakedUUIDs) != 1 || !strings.Contains(m.LeakedUUIDs[0], foreign) {
-			t.Errorf("LeakedUUIDs = %v, want the foreign marker flagged", m.LeakedUUIDs)
-		}
-	})
-
-	t.Run("shared block is not contamination", func(t *testing.T) {
-		// The case the deleted corpus pass existed to get right. Both
-		// sessions hold this marker legitimately and this request sent it,
-		// so reciting it back must not be flagged.
-		plant = shared
-		p := newPoster(t)
-		m := p.do(context.Background(), req, docs, 1, "s2", "i1", 2,
-			&autoState{stream: newCompletionStream(200)}, mine)
-		if len(m.LeakedUUIDs) != 0 {
-			t.Errorf("LeakedUUIDs = %v, want empty: a block both sessions carry is shared, not leaked", m.LeakedUUIDs)
-		}
-	})
 }
 
-// TestSessionRegistersItsMarkersAndDetectsLeaks drives runRouterReplaySession
-// — the dispatch path itself — rather than calling do() with a registry a
-// test built by hand.
-//
-// The gap this closes is specific and was found by mutation: deleting the
-// Acquire call in runRouterReplaySession left every other UUID test passing,
-// because they all supply their own registry. A session that never registers
-// its markers reports zero contamination forever, which is indistinguishable
-// from a clean fleet in the output and is exactly the failure this feature
-// exists to rule out.
-func TestSessionRegistersItsMarkersAndDetectsLeaks(t *testing.T) {
-	const stamp = "run-stamp-B"
-
-	// Another session, already running, whose marker the server will leak.
-	other := buildSessionUUIDs(RouterReplaySession{Instances: []RouterReplayInstance{{
-		Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{userText("other-own", 40)}}},
-	}}}, stamp)
-	foreign := other.uuids[other.hashToTurn["other-own"]]
-
+// TestSessionClaimsItsContentAndDetectsLeaks drives runRouterReplaySession, the
+// dispatch path itself: a session that is not entered in the owner table, or a
+// poster that is not given it, still finds leaks but cannot say whose they are.
+func TestSessionClaimsItsContentAndDetectsLeaks(t *testing.T) {
+	other := newGraphSession()
+	theirs := other.prompt(RouterReplayRequest{Messages: []RouterReplayMessage{userText("other-own", 4000)}}, "", replaySizing{}, 100)
+	foreign := theirs.ids()[5]
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
@@ -1227,65 +1033,38 @@ func TestSessionRegistersItsMarkersAndDetectsLeaks(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	reg := newUUIDRegistry()
-	reg.Acquire(other.uuids, uuidHolder{Series: 99}) // the other session is live
+	owners := newGraphOwners()
+	owners.add(other, uuidHolder{Series: 99, SessionID: "other"})
+	owners.claim(other, theirs.blocks)
 	cfg := AutoBenchmarkConfig{
 		Model:         fmt.Sprintf("dynamic/%s,type=openai,model=test-model", ts.URL),
 		Verify:        true,
 		ReplayNoStamp: true,
-		uuidRegistry:  reg,
+		graphs:        owners,
 	}
+	own := RouterReplayRequest{RequestID: 1, OutputTokens: 100, Messages: []RouterReplayMessage{userText("mine-own", 4000)}}
 	sess := RouterReplaySession{
 		SessionID: "s-under-test",
-		Instances: []RouterReplayInstance{{
-			InstanceID: "i1",
-			Role:       "main",
-			Requests: []RouterReplayRequest{{
-				RequestID:    1,
-				OutputTokens: 100,
-				Messages:     []RouterReplayMessage{userText("mine-own", 40)},
-			}},
-		}},
+		Instances: []RouterReplayInstance{{InstanceID: "i1", Role: "main", Requests: []RouterReplayRequest{own}}},
 	}
-
 	st := newTestAutoState(4)
-	runRouterReplaySession(context.Background(), cfg, st, nil, sess, 1,
-		endpointPicker{}, 30*time.Second,
-		strings.Repeat("session-docs ", 100), newConcurrencyGate(4, false))
-
-	if got := st.valCrossContamUUIDs.Load(); got != 1 {
-		t.Errorf("valCrossContamUUIDs = %d, want 1: the server returned another session's marker "+
-			"and the dispatch path did not report it", got)
+	out := captureStderr(t, func() {
+		runRouterReplaySession(context.Background(), cfg, st, nil, sess, 1, endpointPicker{}, 30*time.Second, newConcurrencyGate(4, false))
+	})
+	if got := st.valCrossContamUUIDs.Load(); got != 1 || !strings.Contains(out, "series=99 session=other") {
+		t.Errorf("%d leaks counted, want 1 attributed to series 99:\n%s", got, out)
 	}
-
-	// The session must have registered its own markers while it ran, and
-	// given them back on the way out — the refcount is both the shared-block
-	// signal and the bound on the live set.
-	live, peak, peakSessions := reg.Stats()
-	if peak < len(other.uuids)+1 {
-		t.Errorf("registry peak = %d, want at least %d: the session never registered its own markers, "+
-			"so nothing it holds could ever be recognised as leaked elsewhere",
-			peak, len(other.uuids)+1)
-	}
-	if peakSessions != 2 {
-		t.Errorf("peak concurrent sessions = %d, want 2: the reported detection window must count "+
-			"the session under test alongside the one already running", peakSessions)
-	}
-	if live != len(other.uuids) {
-		t.Errorf("live markers = %d, want %d (only the still-running other session): the finished "+
-			"session did not release, so the live set grows without bound", live, len(other.uuids))
+	ids := soloPrompt(own).ids()
+	if from := owners.origin(ids[len(ids)-1], newGraphSession()); from.Sessions != 1 || from.First.SessionID != "s-under-test" || !from.First.finished {
+		t.Errorf("the session's own ids are recorded as %+v, want it, finished", from)
 	}
 }
 
-// TestPassStampReachesTheMarkers drives runRouterReplaySession twice over one
-// session — pass 0, then pass 1 — and reads the markers off the wire.
-//
-// Asserted here rather than on buildSessionUUIDs because the defect this
-// guards is in the wiring: buildSessionUUIDs keyed on the run stamp behaves
-// perfectly, and every direct test of it still passes. Only the caller knows
-// which stamp is the pass's, and mutating that call site to pass cfg.RunID was
-// invisible to the whole suite until this existed.
-func TestPassStampReachesTheMarkers(t *testing.T) {
+// TestPassStampReachesTheContent drives runRouterReplaySession twice over one
+// session, pass 0 then pass 1, and reads the ids off the wire. Only the caller
+// knows which stamp is the pass's; with the run's, two live passes of one session
+// would send the same content.
+func TestPassStampReachesTheContent(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1302,10 +1081,10 @@ func TestPassStampReachesTheMarkers(t *testing.T) {
 	defer ts.Close()
 
 	cfg := AutoBenchmarkConfig{
-		Model:        fmt.Sprintf("dynamic/%s,type=openai,model=test-model", ts.URL),
-		Verify:       true,
-		RunID:        "3fa1c2d4-0000-4000-8000-000000000000",
-		uuidRegistry: newUUIDRegistry(),
+		Model:  fmt.Sprintf("dynamic/%s,type=openai,model=test-model", ts.URL),
+		Verify: true,
+		RunID:  "run-7",
+		graphs: newGraphOwners(),
 	}
 	sess := RouterReplaySession{
 		SessionID: "s1",
@@ -1318,7 +1097,7 @@ func TestPassStampReachesTheMarkers(t *testing.T) {
 		}},
 	}
 
-	markersOf := func(pass int) []string {
+	idsOf := func(pass int) []string {
 		mu.Lock()
 		bodies = nil
 		mu.Unlock()
@@ -1326,37 +1105,31 @@ func TestPassStampReachesTheMarkers(t *testing.T) {
 		s.pass = pass
 		st := newTestAutoState(4)
 		runRouterReplaySession(context.Background(), cfg, st, nil, s, 1,
-			endpointPicker{}, 30*time.Second, strings.Repeat("pass-docs ", 50),
+			endpointPicker{}, 30*time.Second,
 			newConcurrencyGate(4, false))
 		mu.Lock()
 		defer mu.Unlock()
 		var out []string
 		for _, b := range bodies {
-			for _, m := range regexp.MustCompile(`\[turn-\d+ id: ([0-9a-f-]{36})\]`).FindAllStringSubmatch(b, -1) {
-				out = append(out, m[1])
-			}
+			out = append(out, uuidRe.FindAllString(b, -1)...)
 		}
 		return out
 	}
 
-	p0, p1 := markersOf(0), markersOf(1)
+	p0, p1 := idsOf(0), idsOf(1)
 	if len(p0) == 0 || len(p1) == 0 {
-		t.Fatalf("no inline markers on the wire (pass0=%d pass1=%d); the test cannot see what it asserts",
+		t.Fatalf("no ids on the wire (pass0=%d pass1=%d); the test cannot see what it asserts",
 			len(p0), len(p1))
 	}
-	if p0[0] == p1[0] {
-		t.Errorf("pass 0 and pass 1 sent the same marker %q. Each pass stamps its content differently "+
-			"so it lands in a disjoint keyspace; markers that do not follow make two live passes of "+
-			"one session look like a single shared block, and a leak between them is scored as each "+
-			"holding its own", p0[0])
+	for _, id := range p0 {
+		if slices.Contains(p1, id) {
+			t.Fatalf("pass 0 and pass 1 both sent %s", id)
+		}
 	}
 }
 
-// TestContentOnlySeparatesReasoningFromContent pins the split that keeps
-// presence and ordering scored on different text. Response merges the
-// reasoning trace so a UUID recited only there still counts as present;
-// ContentOnly must NOT carry it, because ordering is scored on a prefix and
-// a leading reasoning trace fails that test even when the content is correct.
+// Response merges the reasoning trace, so an id leaked only there is still seen;
+// ContentOnly must not carry it, because the answer is read from the content.
 func TestContentOnlySeparatesReasoningFromContent(t *testing.T) {
 	body := strings.NewReader(`{
 		"choices": [{"index": 0, "message": {"role": "assistant", "content": "u1, u2", "reasoning": "first I recall u1, u2 then answer"}, "finish_reason": "stop"}],
@@ -1373,13 +1146,6 @@ func TestContentOnlySeparatesReasoningFromContent(t *testing.T) {
 	}
 	if m.ContentOnly != "u1, u2" {
 		t.Errorf("m.ContentOnly = %q, want exactly the content", m.ContentOnly)
-	}
-	// The whole point: ordering passes on ContentOnly and fails on Response.
-	if !firstLineConformity(m.ContentOnly, []string{"u1", "u2"}) {
-		t.Errorf("firstLineConformity(ContentOnly) = false, want true")
-	}
-	if firstLineConformity(m.Response, []string{"u1", "u2"}) {
-		t.Errorf("firstLineConformity(Response) = true; the reasoning prefix should defeat it")
 	}
 }
 
@@ -1403,54 +1169,13 @@ func TestContentOnlyStreamingSeparatesReasoning(t *testing.T) {
 	if m.ContentOnly != "u1, u2" {
 		t.Errorf("m.ContentOnly = %q, want only the content deltas", m.ContentOnly)
 	}
-	if !firstLineConformity(m.ContentOnly, []string{"u1", "u2"}) {
-		t.Errorf("firstLineConformity(ContentOnly) = false, want true")
-	}
 }
 
-// TestConformsAnyChannel pins the lenient conformity rule: the recited list
-// may open either channel. Recall is what is being measured; which channel a
-// serving stack puts it in is not.
-func TestConformsAnyChannel(t *testing.T) {
-	want := []string{"u1", "u2"}
-	cases := []struct {
-		name                       string
-		content, reasoning, merged string
-		conform                    bool
-	}{
-		{"content leads", "u1, u2 then prose", "idle musing", "", true},
-		{"reasoning leads, content does not", "here is the answer", "u1, u2 recalled", "", true},
-		{"both lead", "u1, u2", "u1, u2", "", true},
-		{"neither leads", "here is the answer", "idle musing", "", false},
-		{"split absent, merged leads", "", "", "u1, u2 then prose", true},
-		{"split absent, merged does not", "", "", "prose first", false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := conformsAnyChannel(c.content, c.reasoning, c.merged, want)
-			if got != c.conform {
-				t.Errorf("conformsAnyChannel(%q,%q,%q) = %v, want %v",
-					c.content, c.reasoning, c.merged, got, c.conform)
-			}
-		})
-	}
-}
-
-// TestReasoningLeadingListScoresConforming is the end-to-end shape of the
-// lenient rule through a real consumer: the model opened its reasoning with
-// the list and its content with prose, which must still score as conforming.
-func TestReasoningLeadingListScoresConforming(t *testing.T) {
-	body := strings.NewReader(`{
-		"choices": [{"index": 0, "message": {"role": "assistant", "content": "Sure, here you go.", "reasoning": "u1, u2 — those are the ids"}, "finish_reason": "stop"}],
-		"usage": {"prompt_tokens": 10, "completion_tokens": 5}
-	}`)
-	var m RequestMetrics
-	consumeOpenAIPlain(body, time.Now(), &m)
-
-	if m.ReasoningOnly != "u1, u2 — those are the ids" {
-		t.Errorf("m.ReasoningOnly = %q, want the reasoning trace alone", m.ReasoningOnly)
-	}
-	if !conformsAnyChannel(m.ContentOnly, m.ReasoningOnly, m.Response, []string{"u1", "u2"}) {
-		t.Errorf("want conforming: reasoning opens with the list")
+// The answer is the content; the reasoning stands in when there is none.
+func TestAnswerChannel(t *testing.T) {
+	for _, c := range []struct{ content, want string }{{"Sure.", "Sure."}, {"", "thought"}, {" \n", "thought"}} {
+		if got := answerChannel(&RequestMetrics{ContentOnly: c.content, ReasoningOnly: "thought"}); got != c.want {
+			t.Errorf("content %q: answer %q, want %q", c.content, got, c.want)
+		}
 	}
 }

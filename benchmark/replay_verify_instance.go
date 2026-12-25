@@ -19,7 +19,7 @@ import (
 // reporting 686 of them is not a contradiction.
 //
 // Every other number in the verify section is a property of a single response:
-// this one was corrupt, that one did not recite its marker. Read that way, a
+// this one was corrupt, that one got an id wrong. Read that way, a
 // run with 40 garbage responses out of 20,000 looks like background noise
 // whatever produced it — one flaky decode per 500 requests is the same figure
 // as one session whose KV went bad and stayed bad for its next fifteen turns.
@@ -34,8 +34,8 @@ import (
 //	                      adjacent at the square of their rate; a prefix that
 //	                      is bad stays bad until the session ends or the
 //	                      entry is evicted.
-//	miss to the end       the series' first PRESENCE_MISS is followed by no
-//	                      correct recite for the rest of the session. A model
+//	miss to the end       the series' first wrong or missing id is followed by
+//	                      no correct answer for the rest of the session. A model
 //	                      that declines one request answers the next; a
 //	                      session that lost its context never gets it back.
 //
@@ -71,7 +71,7 @@ type instanceVerifyState struct {
 	prevGarbage bool // was the previous classified response corrupt
 	garbageRun  bool // two classified responses in a row were
 
-	asked    int // responses that were asked to recite their markers
+	asked    int // responses that were whose answers were scored
 	misses   int // of those, ones missing at least one marker they were asked for
 	missTail int // consecutive misses ending at the latest response asked
 	// missTailTurn is the turn the current unbroken tail of misses began on,
@@ -121,7 +121,7 @@ func (h *instanceVerifyHistory) observe(guid string, seriesNum, turn int, classi
 			s.misses++
 			s.missTail++
 		} else {
-			// A correct recite is the recovery that makes everything before it
+			// A correct answer is the recovery that makes everything before it
 			// survivable, so the tail restarts from here.
 			s.missTail = 0
 		}
@@ -138,9 +138,9 @@ type instanceVerifyTotals struct {
 	classifiedInstances int64 // instances with >=1 response scanned for corruption
 	garbageInstances    int64 // of those, ones that produced any garbage at all
 	garbageRunInstances int64 // of those, ones that produced it twice in a row
-	askedInstances      int64 // instances with >=1 response asked to recite
+	askedInstances      int64 // instances with >=1 scored answer
 	missInstances       int64 // of those, ones that missed at least once
-	missToEndInstances  int64 // of those, ones that never recited correctly again
+	missToEndInstances  int64 // of those, ones that never answered correctly again
 	// missToEnd names them, sorted by series. A count says the fault exists;
 	// these say which conversation to open.
 	missToEnd []seriesMissRun
@@ -215,7 +215,7 @@ func (h *instanceVerifyHistory) totals() instanceVerifyTotals {
 		if s.misses > 0 {
 			t.missInstances++
 		}
-		// misses == missTail says no correct recite followed the first miss;
+		// misses == missTail says no correct answer followed the first miss;
 		// missTail >= 2 says there were later requests to get it right in.
 		// Without that second clause every series whose LAST request happened
 		// to miss would qualify, which is a statement about where the session

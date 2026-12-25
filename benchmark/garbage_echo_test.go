@@ -26,7 +26,7 @@ func TestEchoedReplacementIsNotGarbage(t *testing.T) {
 		t.Fatalf("control rune not counted with the prompt flag on")
 	}
 
-	sig, _ := classifyReproResponse(lone, "", "", reproRef{PromptReplacement: true})
+	sig, _ := classifyReproResponse(lone, "", "", 0, reproRef{PromptReplacement: true})
 	if sig.Kind != reproKindEchoed || sig.EchoedReplacement != 1 {
 		t.Fatalf("repro signature %+v, want echoed_replacement", sig)
 	}
@@ -57,30 +57,29 @@ func TestPromptHasReplacement(t *testing.T) {
 	}
 }
 
-// End to end through do(): replay content cut mid-UTF-8 goes out as U+FFFD,
-// and a lone U+FFFD in the answer is recorded as echoed, not as garbage.
+// End to end through do(): a U+FFFD in the answer is garbage the first time.
+// From then on the prompt carries it, as the model's own output, and a lone one
+// in a later answer is recorded as echoed.
 func TestDoDoesNotFlagEchoedReplacement(t *testing.T) {
 	srv := newReproServer(t, true)
 	rig := newReproRig(t, srv.ts.URL, true, "")
-	req := RouterReplayRequest{Stream: true, OutputTokens: 64, Messages: []RouterReplayMessage{userText("u1", 400)}}
-	run := func(docs string) RequestMetrics {
-		var m RequestMetrics
-		captureStderr(t, func() {
-			m = rig.p.do(context.Background(), req, docs, 1, "sess", "inst", 4, rig.st, nil)
-		})
+	req := RouterReplayRequest{Stream: true, OutputTokens: 64, graph: newGraphSession(), Messages: []RouterReplayMessage{userText("u1", 400)}}
+	run := func(turn int) (m RequestMetrics) {
+		captureStderr(t, func() { m = rig.p.do(context.Background(), req, turn, "sess", "inst", 4, rig.st) })
 		if m.Error != nil {
 			t.Fatal(m.Error)
 		}
 		return m
 	}
-	m := run(strings.Repeat("cut \xe2\x82 here ", 400))
-	if !promptHasReplacement(srv.received()[0]) {
+	if m := run(1); !m.ResponseGarbage || m.EchoedReplacement != 0 {
+		t.Fatalf("clean prompt: garbage=%v echoed=%d, want garbage", m.ResponseGarbage, m.EchoedReplacement)
+	}
+	req.Messages = append(req.Messages, assistantText("a1", 100), userText("u2", 400))
+	m := run(2)
+	if !promptHasReplacement(srv.received()[1]) {
 		t.Fatal("premise: the prompt did not carry U+FFFD")
 	}
 	if m.ResponseGarbage || m.EchoedReplacement != 1 {
 		t.Fatalf("garbage=%v echoed=%d, want an echoed U+FFFD and no garbage", m.ResponseGarbage, m.EchoedReplacement)
-	}
-	if m := run(strings.Repeat("docs ", 200)); !m.ResponseGarbage || m.EchoedReplacement != 0 {
-		t.Fatalf("clean prompt: garbage=%v echoed=%d, want garbage", m.ResponseGarbage, m.EchoedReplacement)
 	}
 }

@@ -7,11 +7,6 @@ import (
 	"testing"
 )
 
-const sysFirstDocs = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
-	"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
-	"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
-	"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-
 // lateSystemRequest is a captured agentic turn: a leading system block, then
 // user / assistant tool_use / user tool_result, with a per-turn reminder as a
 // system message after the tool turns and a developer message after that.
@@ -72,10 +67,7 @@ func openAIRoles(t *testing.T, body []byte) []string {
 
 func TestSystemFirstOpenAINoLateSystemAfterConversation(t *testing.T) {
 	req := hoistSystemMessages(lateSystemRequest())
-	body, _, err := buildOpenAIChatCompletionsBody(req, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	body := wireBytes(t, req, "openai", "run", replaySizing{})
 	roles := openAIRoles(t, body)
 	seenConv := false
 	nSys := 0
@@ -89,14 +81,14 @@ func TestSystemFirstOpenAINoLateSystemAfterConversation(t *testing.T) {
 			seenConv = true
 		}
 	}
-	// RUN_GUID + 1 system block + output instruction + 2 hoisted.
-	if nSys != 5 {
-		t.Fatalf("system messages = %d, want 5 (%v)", nSys, roles)
+	// Stamp and instruction, 1 system block, 2 hoisted.
+	if nSys != 4 {
+		t.Fatalf("system messages = %d, want 4 (%v)", nSys, roles)
 	}
 
 	// Without the flag the reminder stays where it was captured.
-	plain, _, _ := buildOpenAIChatCompletionsBody(lateSystemRequest(), sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-	if r := openAIRoles(t, plain); !strings.Contains(strings.Join(r, ","), "tool,system") {
+	plain := wireBytes(t, lateSystemRequest(), "openai", "run", replaySizing{})
+	if r := openAIRoles(t, plain); !strings.Contains(strings.Join(r, ","), "user,system,user") {
 		t.Fatalf("flag-off body lost the captured late system message: %v", r)
 	}
 }
@@ -114,24 +106,16 @@ func TestSystemFirstNoSystemMessagesUnchanged(t *testing.T) {
 	if hoisted.hoistedSystem != 0 {
 		t.Fatalf("hoistedSystem = %d, want 0", hoisted.hoistedSystem)
 	}
-	a, ca, _ := buildOpenAIChatCompletionsBody(req, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-	b, cb, _ := buildOpenAIChatCompletionsBody(hoisted, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-	if !bytes.Equal(a, b) || ca != cb {
-		t.Fatal("OpenAI body changed for a request with no system messages")
-	}
-	a, ca, _ = buildAnthropicMessagesBody(req, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil)
-	b, cb, _ = buildAnthropicMessagesBody(hoisted, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil)
-	if !bytes.Equal(a, b) || ca != cb {
-		t.Fatal("Anthropic body changed for a request with no system messages")
+	for _, api := range []string{"openai", "anthropic"} {
+		if !bytes.Equal(wireBytes(t, req, api, "run", replaySizing{}), wireBytes(t, hoisted, api, "run", replaySizing{})) {
+			t.Fatalf("%s body changed for a request with no system messages", api)
+		}
 	}
 }
 
 func TestSystemFirstAnthropicSystemArray(t *testing.T) {
 	req := hoistSystemMessages(lateSystemRequest())
-	body, _, err := buildAnthropicMessagesBody(req, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	body := wireBytes(t, req, "anthropic", "run", replaySizing{})
 	var parsed struct {
 		System   []map[string]interface{} `json:"system"`
 		Messages []map[string]interface{} `json:"messages"`
@@ -139,12 +123,13 @@ func TestSystemFirstAnthropicSystemArray(t *testing.T) {
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		t.Fatal(err)
 	}
-	// RUN_GUID + 1 block + instruction + 2 hoisted.
-	if len(parsed.System) != 5 {
-		t.Fatalf("system blocks = %d, want 5", len(parsed.System))
+	// Stamp and instruction, 1 block, 2 hoisted, in captured order.
+	if len(parsed.System) != 4 {
+		t.Fatalf("system blocks = %d, want 4", len(parsed.System))
 	}
-	if parsed.System[3]["text"] != hoistedSystemText(req.Messages[0], sysFirstDocs, replaySizing{}) ||
-		parsed.System[4]["text"] != hoistedSystemText(req.Messages[1], sysFirstDocs, replaySizing{}) {
+	one := req
+	one.Messages = append([]RouterReplayMessage{req.Messages[0]}, req.Messages[2:]...)
+	if alone := soloStamped(one); parsed.System[2]["text"] != alone.system[2].text || parsed.System[3]["text"] == alone.system[2].text {
 		t.Fatal("hoisted system text out of order")
 	}
 	for _, m := range parsed.Messages {
@@ -152,70 +137,14 @@ func TestSystemFirstAnthropicSystemArray(t *testing.T) {
 			t.Fatal("system role left inside messages")
 		}
 	}
-	if len(parsed.Messages) != 4 {
-		t.Fatalf("messages = %d, want 4", len(parsed.Messages))
+	// The example's two, the query of the captured assistant turn joining u1, and
+	// the 4 that are not system messages.
+	if len(parsed.Messages) != 6 {
+		t.Fatalf("messages = %d, want 6", len(parsed.Messages))
 	}
 }
 
-// canonicalOrderIn asserts each needle occurs in hay, in the given order.
-func canonicalOrderIn(t *testing.T, label, hay string, needles []string) {
-	t.Helper()
-	pos := 0
-	for i, n := range needles {
-		k := strings.Index(hay[pos:], n)
-		if k < 0 {
-			t.Fatalf("%s: piece %d missing or out of order", label, i)
-		}
-		pos += k + len(n)
-	}
-}
-
-// The estimator's canonical text must follow the wire order: hoisted system
-// text before the conversation (and, on Anthropic, before the tools).
-func TestSystemFirstCanonicalMatchesWire(t *testing.T) {
-	req := hoistSystemMessages(lateSystemRequest())
-	req.Tools = &RouterReplayToolsSpec{Count: 1, Bytes: 400, Hash: "tools"}
-
-	_, canon, _ := buildOpenAIChatCompletionsBody(req, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil, "", "", false)
-	var pieces []string
-	for _, m := range req.Messages {
-		for _, blk := range buildMessageContent(m, sysFirstDocs, replaySizing{}, nil) {
-			for _, k := range []string{"text", "content"} {
-				if v, ok := blk[k]; ok && v.(string) != "" {
-					pieces = append(pieces, v.(string))
-				}
-			}
-		}
-	}
-	canonicalOrderIn(t, "openai", canon, pieces)
-
-	body, canon, _ := buildAnthropicMessagesBody(req, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil)
-	var parsed struct {
-		System []map[string]interface{} `json:"system"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		t.Fatal(err)
-	}
-	toolText := toolDescriptions(req.Tools, sysFirstDocs, replaySizing{})[0]
-	wireOrder := []string{
-		parsed.System[3]["text"].(string),
-		parsed.System[4]["text"].(string),
-		toolText,
-	}
-	for _, m := range req.Messages[2:] {
-		for _, blk := range buildMessageContent(m, sysFirstDocs, replaySizing{}, nil) {
-			if v, ok := blk["text"]; ok {
-				wireOrder = append(wireOrder, v.(string))
-			}
-		}
-	}
-	canonicalOrderIn(t, "anthropic", canon, wireOrder)
-	// Same text as the captured-order canonical, only moved: nothing is
-	// dropped or carried twice (every system message here is one block).
-	plain := lateSystemRequest()
-	plain.Tools = req.Tools
-	_, plainCanon, _ := buildAnthropicMessagesBody(plain, sysFirstDocs, "m", "run", 0, 0, false, replaySizing{}, nil)
-	if len(canon) != len(plainCanon) {
-		t.Fatalf("anthropic canonical length %d, captured order %d", len(canon), len(plainCanon))
-	}
+// soloStamped is req's prompt under the stamp the bodies above are built with.
+func soloStamped(req RouterReplayRequest) *graphPrompt {
+	return newGraphSession().prompt(req, "run", replaySizing{}, pickMaxTokens(req, 0, 0))
 }

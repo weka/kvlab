@@ -21,10 +21,9 @@ nothing. It covers router replay and keeps:
   `classifyGarbage` counts U+FFFD runes, and a response is garbage when its
   U+FFFD, NUL or C0-control count is above zero. The exception is a prompt
   that itself carries U+FFFD. Then a U+FFFD in the response may be the model
-  echoing its input, so it is not counted as garbage. kvlab's own content
-  builders cut the corpus on rune boundaries and load it as valid UTF-8, so
-  their prompts never carry U+FFFD; the rule is a safety net for prompts that
-  do. The summary counts these requests
+  echoing its input, so it is not counted as garbage. kvlab's own prompts are
+  plain ASCII; it gets into one only through an earlier output of the model,
+  which the history repeats. The summary counts these requests
   on its own line ("U+FFFD echoed from the prompt"), and the repro signature
   marks such a response `echoed_replacement`. NUL and control runes still
   count either way. A lone U+FFFD at character 0
@@ -32,8 +31,8 @@ nothing. It covers router replay and keeps:
   nothing but U+FFFD gets `tail_babble`;
 - **every dead instance**, in either mode, using the two shapes the verify
   summary already counts. For back-to-back garbage, both corrupt responses are
-  kept, plus later consecutive ones. For a presence miss with no correct recite
-  to the end of the session ("never recovering a miss"), the first and last
+  kept, plus later consecutive ones. For a wrong or missing id with no correct
+  answer to the end of the session ("never recovering a miss"), the first and last
   responses of that tail are kept. `--repro-capture=dead` keeps only these, plus
   contamination.
 
@@ -44,7 +43,7 @@ Each kept request is written to `<dump dir>/repro/s<series>-<instance>-t<turn>/`
 | `request.json` | the request body bytes exactly as sent |
 | `response.raw` | the response bytes as received (SSE framing included) |
 | `response.merged.txt` | the readable merge the verdict was scored on |
-| `meta.json` | series, session, instance, turn, `x_request_id`, reason, method, URL, path and non-secret headers, `backend_url`, timestamps, TTFT, status, the classifier signature and verdict, the reference markers, usage (prompt, cached, output tokens, vLLM KV details), and the first 3 content deltas with their raw event line and text bytes in hex |
+| `meta.json` | series, session, instance, turn, `x_request_id`, reason, method, URL, path and non-secret headers, `backend_url`, timestamps, TTFT, status, the classifier signature and verdict, the correct answer and foreign ids, usage (prompt, cached, output tokens, vLLM KV details), and the first 3 content deltas with their raw event line and text bytes in hex |
 
 `backend_url` is the upstream the kvlab router reports in `X-Kvlab-Backend`. It
 is empty when the request went straight to a server. When the run ends,
@@ -69,8 +68,8 @@ the URL the request was first sent to. None of this counts against `--timeout`.
 Each repeat is classified by the benchmark's own classifier:
 
 - `reproduces`: the same signature. For garbage, the same verdict class
-  (`mid_response`, `tail_babble`, ...). For a miss, the same markers missing.
-  For contamination, the same foreign markers again.
+  (`mid_response`, `tail_babble`, ...). For a miss, the same ids missing.
+  For contamination, the same foreign ids again.
 - `clean`: no fault.
 - `differs`: some other fault.
 

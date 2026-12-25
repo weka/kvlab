@@ -40,6 +40,10 @@ import (
 //     captured prompt. A run that cannot get there in calibrateMaxProbes
 //     fails rather than running at a size it could not hold.
 //
+// Graph content also needs the tokens an id takes, to ask for answers of the
+// captured output size; two more probes measure it (measureIDTokens), under a
+// given scale too.
+//
 // The accepted scale is printed beside the seed: --seed reproduces content,
 // the scale reproduces sizes, and identical bytes need both
 // (--seed=S --replay-token-scale=X). An explicit --replay-token-scale or
@@ -156,7 +160,7 @@ func probeNonce() string {
 // returns the prompt tokens the server reported. The probe is not a run
 // request: max_tokens 1, not streamed, stamped with nonce, and nothing about
 // it reaches the run's state.
-func (p *replayPoster) probePromptTokens(ctx context.Context, req RouterReplayRequest, docs, nonce string, scale float64) (int, error) {
+func (p *replayPoster) probePromptTokens(ctx context.Context, req RouterReplayRequest, nonce string, scale float64) (int, error) {
 	req.Stream = false
 	req.OutputTokens, req.MaxTokens = 1, 1
 	req.passStamp = nonce
@@ -164,17 +168,55 @@ func (p *replayPoster) probePromptTokens(ctx context.Context, req RouterReplayRe
 		req = hoistSystemMessages(req)
 	}
 	sz := replaySizing{Scale: scale}
-	var body []byte
-	var err error
-	if p.apiType == "anthropic" {
-		body, _, err = buildAnthropicMessagesBody(req, docs, p.model, nonce, 0, 0, false, sz, nil)
-	} else {
-		body, _, err = buildOpenAIChatCompletionsBody(req, docs, p.model, nonce, 0, 0, false, sz, nil,
-			p.reasoningEffort, p.thinking, p.apiType == "openai_sglang")
-	}
+	body, err := buildGraphBody(newGraphSession().prompt(req, nonce, sz, 1), req, p.apiType, p.model, nonce, 1, false, p.reasoningEffort, p.thinking)
 	if err != nil {
 		return 0, fmt.Errorf("build probe: %w", err)
 	}
+	return p.sendProbe(ctx, body, nonce)
+}
+
+// measureIDTokens returns how many tokens an id of a graph answer takes, its
+// separator included: the difference between two probe prompts, one holding a
+// longer answer than the other. Every path ends at the root, so its tokens weigh
+// more than any other id's, and the answers here end at the root of the content
+// stamp the run uses. The other ids are fixed: a seed reproduces the number.
+func (p *replayPoster) measureIDTokens(ctx context.Context, stamp string) (float64, error) {
+	const pathIDs, paths = 8, 40
+	tag, root := graphKey{}.next("id tokens").block(0), newNodeID(graphRootKey(stamp).block(0), 0).String()
+	probe := func(paths int) (int, error) {
+		answer := make([]graphPath, paths)
+		for i := range pathIDs * paths {
+			id := newNodeID(tag, i).String()
+			if i%pathIDs == pathIDs-1 {
+				id = root
+			}
+			answer[i/pathIDs] = append(answer[i/pathIDs], id)
+		}
+		prompt := &graphPrompt{msgs: []graphText{{role: "user", text: answerText(answer)}}}
+		body, err := buildGraphBody(prompt, RouterReplayRequest{}, p.apiType, p.model, "", 1, false, p.reasoningEffort, p.thinking)
+		if err != nil {
+			return 0, err
+		}
+		return p.sendProbe(ctx, body, probeNonce())
+	}
+	short, err := probe(1)
+	if err != nil {
+		return 0, err
+	}
+	long, err := probe(1 + paths)
+	if err != nil {
+		return 0, err
+	}
+	perID := math.Round(100*float64(long-short)/(pathIDs*paths)) / 100
+	if perID < 1 {
+		return 0, fmt.Errorf("%d more ids took the prompt from %d to %d tokens", pathIDs*paths, short, long)
+	}
+	return perID, nil
+}
+
+// sendProbe sends a calibration probe and returns the prompt tokens the server
+// reported for it.
+func (p *replayPoster) sendProbe(ctx context.Context, body []byte, nonce string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, calibrateProbeTimeout)
 	defer cancel()
 	attempts := p.endpointAttempts()
@@ -265,6 +307,8 @@ type replaySizingResolution struct {
 	Source string
 	Probe  calibrationProbe
 	Steps  []calibrationStep
+	// IDTokens is replaySizing.IDTokens, measured on the server.
+	IDTokens float64
 	// Elapsed is the wall time calibration took (0 when it did not run):
 	// setup time, outside the run's --timeout.
 	Elapsed time.Duration
@@ -273,7 +317,7 @@ type replaySizingResolution struct {
 // calibrateModels resolves every model's replay sizing, concurrently (each
 // model probes its own server), before any model's run starts. The error is
 // the first model whose calibration failed; each failure is also printed.
-func calibrateModels(ctx context.Context, cfg AutoBenchmarkConfig, models []string, docs string) ([]replaySizingResolution, error) {
+func calibrateModels(ctx context.Context, cfg AutoBenchmarkConfig, models []string) ([]replaySizingResolution, error) {
 	// SIGINT during calibration stops it; the run's own handler is not
 	// installed yet.
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -287,7 +331,7 @@ func calibrateModels(ctx context.Context, cfg AutoBenchmarkConfig, models []stri
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[i], errs[i] = calibrateModel(ctx, mcfg, docs)
+			out[i], errs[i] = calibrateModel(ctx, mcfg)
 		}()
 	}
 	wg.Wait()
@@ -315,10 +359,10 @@ func calibrateModels(ctx context.Context, cfg AutoBenchmarkConfig, models []stri
 
 // calibrateModel resolves one model's sizing under calibrateTotalTimeout and
 // logs the probes and the time taken.
-func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig, docs string) (replaySizingResolution, error) {
+func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig) (replaySizingResolution, error) {
 	name := shortModelName(cfg.Model)
 	var poster *replayPoster
-	if !cfg.DryRun && cfg.ReplayTokenScale <= 0 && cfg.ReplayCharsPerToken <= 0 {
+	if !cfg.DryRun {
 		p, err := newReplayPoster(cfg.Model, config.GetAPIKeys(), "", "", false, 0, 0, 0, nil, nil)
 		if err != nil {
 			return replaySizingResolution{}, err
@@ -331,7 +375,18 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig, docs string) (
 	start := time.Now()
 	cctx, cancel := context.WithTimeout(ctx, calibrateTotalTimeout)
 	defer cancel()
-	res, err := resolveReplayScale(cctx, cfg, poster, docs)
+	res, err := resolveReplayScale(cctx, cfg, poster)
+	if err == nil && poster != nil {
+		stamp := cfg.RunID
+		if cfg.ReplayNoStamp {
+			stamp = ""
+		}
+		if res.IDTokens, err = poster.measureIDTokens(cctx, stamp); err != nil {
+			err = fmt.Errorf("measure the tokens of an id: %w", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "[calibrate][%s] an id of an answer takes %.2f tokens\n", name, res.IDTokens)
+		}
+	}
 	if poster != nil {
 		res.Elapsed = time.Since(start)
 	}
@@ -353,7 +408,7 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig, docs string) (
 // given, none under --replay-chars-per-token or a dry run, and otherwise a
 // calibrated one. The error is a calibration that could not converge, or a
 // probe the server refused.
-func resolveReplayScale(ctx context.Context, cfg AutoBenchmarkConfig, poster *replayPoster, docs string) (replaySizingResolution, error) {
+func resolveReplayScale(ctx context.Context, cfg AutoBenchmarkConfig, poster *replayPoster) (replaySizingResolution, error) {
 	switch {
 	case cfg.ReplayTokenScale > 0:
 		return replaySizingResolution{Scale: cfg.ReplayTokenScale, Source: scaleSourceGiven}, nil
@@ -376,7 +431,7 @@ func resolveReplayScale(ctx context.Context, cfg AutoBenchmarkConfig, poster *re
 	}
 	nonce := probeNonce()
 	scale, steps, err := calibrateScale(probe.target, func(s float64) (int, error) {
-		return poster.probePromptTokens(ctx, probe.req, docs, nonce, s)
+		return poster.probePromptTokens(ctx, probe.req, nonce, s)
 	})
 	res := replaySizingResolution{Scale: scale, Source: scaleSourceCalibrated, Probe: probe, Steps: steps}
 	return res, err

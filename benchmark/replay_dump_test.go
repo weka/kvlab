@@ -24,17 +24,15 @@ import (
 // that the response file holds the SSE framing the server emitted rather than
 // the parsed text, and that the metadata carries the verdict derived from them.
 func TestDumpCapturesTheWireNotTheParse(t *testing.T) {
-	const stamp = "dump-stamp"
-	su := buildSessionUUIDs(RouterReplaySession{Instances: []RouterReplayInstance{{
-		Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{userText("turn-a", 40)}}},
-	}}}, stamp)
-	marker := su.uuids[0]
+	req := RouterReplayRequest{Stream: true, OutputTokens: 60, Messages: []RouterReplayMessage{userText("turn-a", 4000)}}
+	answer := soloPrompt(req).answer[0]
+	marker := answer[1]
 
 	// Streamed, so the raw capture and the parsed text differ visibly.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
-		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", "I recall "+marker)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", answer.String())
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer ts.Close()
@@ -50,16 +48,11 @@ func TestDumpCapturesTheWireNotTheParse(t *testing.T) {
 		t.Fatalf("newReplayPoster: %v", err)
 	}
 	p.uuidEnabled = true
-	p.registry = newUUIDRegistry()
-	p.registry.Acquire(su.uuids, uuidHolder{Series: 1})
+	p.graphs = newGraphOwners()
 	p.dumper = dumper
 
-	req := RouterReplayRequest{
-		Stream: true, OutputTokens: 400, // room for the recite ask
-		Messages: []RouterReplayMessage{userText("turn-a", 40)},
-	}
-	m := p.do(context.Background(), req, strings.Repeat("dump-docs ", 50), 7, "s1", "inst-1", 3,
-		&autoState{stream: newCompletionStream(200)}, su)
+	m := p.do(context.Background(), req, 7, "s1", "inst-1", 3,
+		&autoState{stream: newCompletionStream(200)})
 	if m.Error != nil {
 		t.Fatalf("request failed: %v", m.Error)
 	}
@@ -120,7 +113,7 @@ func TestDumpStopsAtItsLimitOutLoud(t *testing.T) {
 		t.Fatalf("newRequestDumper: %v", err)
 	}
 	for i := 0; i < 5; i++ {
-		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i}, []byte("req"), []byte("resp"), []byte("merged"))
+		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i}, []byte("req"), []byte("resp"), "merged")
 	}
 	got, _ := filepath.Glob(filepath.Join(dir, "*.request.json"))
 	if len(got) != 2 {
@@ -135,7 +128,7 @@ func TestDumperOffIsFree(t *testing.T) {
 	if err != nil || d != nil {
 		t.Fatalf("newRequestDumper(dumpAll, \"\") = %v, %v; want nil, nil", d, err)
 	}
-	d.dump(dumpMeta{}, nil, nil, nil) // must not panic
+	d.dump(dumpMeta{}, nil, nil, "") // must not panic
 }
 
 // TestGarbageDumpKeepsTheCorruptExchangesAndNothingElse: the default-on
@@ -148,7 +141,7 @@ func TestGarbageDumpKeepsTheCorruptExchangesAndNothingElse(t *testing.T) {
 		t.Fatalf("newRequestDumper: %v", err)
 	}
 	for i := 0; i < 5; i++ {
-		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i, Garbage: i == 2}, []byte("req"), []byte("resp"), []byte("merged"))
+		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i, Garbage: i == 2}, []byte("req"), []byte("resp"), "merged")
 	}
 	got, _ := filepath.Glob(filepath.Join(dir, "*.request.json"))
 	if len(got) != 1 {
@@ -173,12 +166,12 @@ func TestGarbageDumpCreatesNoDirectoryUntilItHasSomething(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRequestDumper: %v", err)
 	}
-	d.dump(dumpMeta{Series: 1, Instance: "i", Turn: 1}, []byte("req"), []byte("resp"), []byte("merged"))
+	d.dump(dumpMeta{Series: 1, Instance: "i", Turn: 1}, []byte("req"), []byte("resp"), "merged")
 	if dir, n, _ := d.Written(); dir != "" || n != 0 {
 		t.Fatalf("a clean exchange created %q with %d written; want no directory at all", dir, n)
 	}
 
-	d.dump(dumpMeta{Series: 1, Instance: "i", Turn: 2, Garbage: true}, []byte("req"), []byte("resp"), []byte("merged"))
+	d.dump(dumpMeta{Series: 1, Instance: "i", Turn: 2, Garbage: true}, []byte("req"), []byte("resp"), "merged")
 	dir, n, garbageOnly := d.Written()
 	if dir == "" {
 		t.Fatal("the first corrupt exchange did not resolve a directory")
@@ -203,10 +196,10 @@ func TestGarbageDumpLimitBoundsWhatIsWritten(t *testing.T) {
 		t.Fatalf("newRequestDumper: %v", err)
 	}
 	for i := 0; i < 50; i++ {
-		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i}, []byte("req"), []byte("resp"), []byte("merged"))
+		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i}, []byte("req"), []byte("resp"), "merged")
 	}
 	for i := 50; i < 55; i++ {
-		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i, Garbage: true}, []byte("req"), []byte("resp"), []byte("merged"))
+		d.dump(dumpMeta{Series: 1, Instance: "i", Turn: i, Garbage: true}, []byte("req"), []byte("resp"), "merged")
 	}
 	got, _ := filepath.Glob(filepath.Join(dir, "*.request.json"))
 	if len(got) != 2 {
@@ -223,11 +216,6 @@ func TestGarbageDumpLimitBoundsWhatIsWritten(t *testing.T) {
 // the corruption sat, what the model produced instead — is answerable only from
 // the bytes, which are gone by the time the summary prints.
 func TestGarbageResponseIsCapturedWholeThroughDo(t *testing.T) {
-	const stamp = "garbage-stamp"
-	su := buildSessionUUIDs(RouterReplaySession{Instances: []RouterReplayInstance{{
-		Requests: []RouterReplayRequest{{Messages: []RouterReplayMessage{userText("turn-a", 40)}}},
-	}}}, stamp)
-
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
@@ -247,16 +235,15 @@ func TestGarbageResponseIsCapturedWholeThroughDo(t *testing.T) {
 		t.Fatalf("newReplayPoster: %v", err)
 	}
 	p.uuidEnabled = true
-	p.registry = newUUIDRegistry()
-	p.registry.Acquire(su.uuids, uuidHolder{Series: 1})
+	p.graphs = newGraphOwners()
 	p.dumper = dumper
 
 	req := RouterReplayRequest{
 		Stream: true, OutputTokens: 400,
 		Messages: []RouterReplayMessage{userText("turn-a", 40)},
 	}
-	m := p.do(context.Background(), req, strings.Repeat("dump-docs ", 50), 4, "s1", "inst-1", 2,
-		&autoState{stream: newCompletionStream(200)}, su)
+	m := p.do(context.Background(), req, 4, "s1", "inst-1", 2,
+		&autoState{stream: newCompletionStream(200)})
 	if m.Error != nil {
 		t.Fatalf("request failed: %v", m.Error)
 	}
