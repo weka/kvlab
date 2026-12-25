@@ -2,8 +2,10 @@ package benchmark
 
 import (
 	"io"
+	"math"
 	"net/http"
 	"sync/atomic"
+	"time"
 )
 
 // Counting what is genuinely outstanding at the server, as distinct from what
@@ -33,9 +35,26 @@ type inflightTransport struct {
 	n    *atomic.Int64
 }
 
+// replayTransport is http.DefaultTransport keeping every connection a run opens
+// for its next request. The default keeps two idle ones per host, so at any
+// real concurrency nearly every request would pay for a connection of its own,
+// in its TTFT as well as in client CPU, and leave a local port in TIME_WAIT
+// that a fast run exhausts.
+//
+// An idle connection is dropped after 3s because uvicorn, which serves vLLM and
+// SGLang, closes one after 5s by default. A request sent as the server closes
+// fails, and a POST is not retried, so the client has to close first.
+var replayTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 0 // no limit
+	t.MaxIdleConnsPerHost = math.MaxInt
+	t.IdleConnTimeout = 3 * time.Second
+	return t
+}()
+
 func newInflightTransport(base http.RoundTripper, n *atomic.Int64) http.RoundTripper {
 	if base == nil {
-		base = http.DefaultTransport
+		base = replayTransport
 	}
 	// No counter, no wrapper. A caller with nothing to report should get plain
 	// transport behaviour rather than a panic on the first request — counting is

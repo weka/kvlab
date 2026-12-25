@@ -2,8 +2,11 @@ package benchmark
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -110,4 +113,51 @@ func TestNilCounterIsAPlainTransport(t *testing.T) {
 		t.Fatalf("get with no counter: %v", err)
 	}
 	resp.Body.Close()
+}
+
+// Requests that follow one another run on the connections already open, however
+// many run at once.
+func TestReplayReusesConnections(t *testing.T) {
+	const conc, rounds = 32, 5
+	var opened atomic.Int64
+	var together sync.WaitGroup
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		together.Done()
+		together.Wait() // hold the round open until all of it has arrived
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	ts.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	ts.Start()
+	defer ts.Close()
+
+	for range rounds {
+		together.Add(conc)
+		var wg sync.WaitGroup
+		for range conc {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// A client each: posters are made per endpoint and share the pool.
+				c := &http.Client{Transport: newInflightTransport(nil, new(atomic.Int64))}
+				resp, err := c.Post(ts.URL, "application/json", strings.NewReader("{}"))
+				if err != nil {
+					t.Error(err)
+					together.Done()
+					return
+				}
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}()
+		}
+		wg.Wait()
+		time.Sleep(20 * time.Millisecond) // connections return to the pool just after EOF
+	}
+	if n := opened.Load(); n > conc+conc/4 {
+		t.Errorf("%d connections for %d requests at a time, want about %d", n, conc, conc)
+	}
 }
