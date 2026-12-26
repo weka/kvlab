@@ -41,9 +41,9 @@ type inflightTransport struct {
 // in its TTFT as well as in client CPU, and leave a local port in TIME_WAIT
 // that a fast run exhausts.
 //
-// An idle connection is dropped after 3s because uvicorn, which serves vLLM and
-// SGLang, closes one after 5s by default. A request sent as the server closes
-// fails, and a POST is not retried, so the client has to close first.
+// An idle connection is dropped after 3s because servers commonly close one
+// after 5s, and a request sent as the server closes is lost. A server may close
+// sooner than that, so the requests also carry resendIfConnectionWasClosed.
 var replayTransport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConns = 0 // no limit
@@ -51,6 +51,16 @@ var replayTransport = func() *http.Transport {
 	t.IdleConnTimeout = 3 * time.Second
 	return t
 }()
+
+// resendIfConnectionWasClosed lets the transport send r again, on another
+// connection, when the reused one it went out on turns out to be closed before
+// any of the response arrived. Go does this for a POST only if it is marked
+// idempotent, which a completion is: nothing at the server depends on whether
+// an earlier copy was seen. An empty value marks it without sending a header.
+// A failure on a new connection is the server's answer and is still reported.
+func resendIfConnectionWasClosed(r *http.Request) {
+	r.Header["Idempotency-Key"] = []string{}
+}
 
 func newInflightTransport(base http.RoundTripper, n *atomic.Int64) http.RoundTripper {
 	if base == nil {

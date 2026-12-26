@@ -457,6 +457,7 @@ func (p *replayPoster) sendOnce(ctx context.Context, url string, bodyBytes []byt
 	if err != nil {
 		return nil, err
 	}
+	resendIfConnectionWasClosed(httpReq)
 	httpReq.Header.Set("Content-Type", "application/json")
 	if xRequestID != "" {
 		httpReq.Header.Set("X-Request-Id", xRequestID)

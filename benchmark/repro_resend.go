@@ -368,6 +368,7 @@ func (r *resender) post(ctx context.Context, target, apiType string, headers map
 		cancel()
 		return nil, err
 	}
+	resendIfConnectionWasClosed(req)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}

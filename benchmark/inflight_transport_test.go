@@ -1,6 +1,8 @@
 package benchmark
 
 import (
+	"bufio"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -159,5 +161,91 @@ func TestReplayReusesConnections(t *testing.T) {
 	}
 	if n := opened.Load(); n > conc+conc/4 {
 		t.Errorf("%d connections for %d requests at a time, want about %d", n, conc, conc)
+	}
+}
+
+// hangUpServer answers like an HTTP server, except that hangUp decides, from
+// the connection and the request's place on it (both from 0), which requests
+// are read and then dropped by closing the connection. It reports the body and
+// headers of every request it read.
+func hangUpServer(t *testing.T, hangUp func(conn, req int) bool) (url string, seen func() (bodies []string, headers []http.Header)) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var mu sync.Mutex
+	var bodies []string
+	var headers []http.Header
+	go func() {
+		for conn := 0; ; conn++ {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for req := 0; ; req++ {
+					r, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					b, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					bodies, headers = append(bodies, string(b)), append(headers, r.Header)
+					mu.Unlock()
+					if hangUp(conn, req) {
+						return
+					}
+					io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				}
+			}()
+		}
+	}()
+	return "http://" + ln.Addr().String(), func() ([]string, []http.Header) {
+		mu.Lock()
+		defer mu.Unlock()
+		return bodies, headers
+	}
+}
+
+// A request that meets a reused connection being closed is sent again whole,
+// on a new one, and the run sees only the answer.
+func TestReplayResendsWhenTheServerClosedAnIdleConnection(t *testing.T) {
+	url, seen := hangUpServer(t, func(conn, req int) bool { return conn == 0 && req == 1 })
+	p := &replayPoster{client: &http.Client{Transport: newInflightTransport(nil, new(atomic.Int64))}, apiType: "openai"}
+	for _, body := range []string{"first", "second"} {
+		resp, err := p.sendOnce(context.Background(), url, []byte(body), true, "")
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		time.Sleep(20 * time.Millisecond) // the connection returns to the pool just after EOF
+	}
+	bodies, headers := seen()
+	if got := strings.Join(bodies, ","); got != "first,second,second" {
+		t.Errorf("the server read %s, want first,second,second", got)
+	}
+	for _, h := range headers {
+		if _, ok := h["Idempotency-Key"]; ok {
+			t.Error("the marker went out as a header")
+		}
+	}
+}
+
+// A server that hangs up on a new connection has failed the request: it is
+// reported, not sent again.
+func TestReplayReportsAHangUpOnANewConnection(t *testing.T) {
+	url, seen := hangUpServer(t, func(int, int) bool { return true })
+	p := &replayPoster{client: &http.Client{Transport: newInflightTransport(nil, new(atomic.Int64))}, apiType: "openai"}
+	if resp, err := p.sendOnce(context.Background(), url, []byte("x"), true, ""); err == nil {
+		resp.Body.Close()
+		t.Fatal("no error for a request the server dropped")
+	}
+	if bodies, _ := seen(); len(bodies) != 1 {
+		t.Errorf("sent %d times, want once", len(bodies))
 	}
 }
