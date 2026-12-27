@@ -102,8 +102,8 @@ var (
 // true, the first model id the endpoint advertises.
 //
 // This sits on the benchmark request hot path: GetChatGetter — and thus
-// ParseDynamicModel/resolveDynamicEndpoint — is called fresh per request in
-// several benchmark modes (see benchmark/embed.go, throughput.go), so a
+// ParseDynamicModel/resolveDynamicEndpoint — is called fresh per request by
+// the benchmark (see runSingleRequest in benchmark/bench_prompts.go), so a
 // single benchmark run can call this thousands of times for the very same
 // endpoint. The sync.Once per rawBase key guarantees the underlying network
 // probe(s) fire exactly once per process per distinct endpoint, no matter

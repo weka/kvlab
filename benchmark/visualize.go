@@ -25,11 +25,8 @@ import (
 var aliasParamRe = regexp.MustCompile(`alias=([a-zA-Z0-9._-]+)`)
 
 // extractAlias returns the alias embedded in a raw (unsanitized) model spec
-// string, or "" if none is present. Unlike GetModelDisplayName (which falls
-// back to returning the full model string for display purposes, so it never
-// signals "no alias"), this distinguishes "has a real alias" from "doesn't" —
-// required so callers can fall through to a different label source instead
-// of using the full raw spec string as a label.
+// string, or "" if none is present, so callers can fall through to a different
+// label source instead of using the full raw spec string as a label.
 func extractAlias(modelStr string) string {
 	if llm.IsDynamicModel(modelStr) {
 		if cfg, err := llm.ParseDynamicModel(modelStr); err == nil && cfg.Alias != "" {

@@ -5,7 +5,6 @@ package cli
 // subcommand surface stays identical without duplicating the struct.
 type BenchmarkCommands struct {
 	Auto           BenchmarkAutoCommand           `command:"auto" description:"Auto-scaling benchmark to find max throughput"`
-	Throughput     BenchmarkThroughputCommand     `command:"throughput" description:"Three-phase throughput benchmark (cold prefill, warm prefill, decode)"`
 	Visualize      BenchmarkVisualizeCommand      `command:"visualize" description:"Generate HTML visualization from request data directory"`
 	VisualizeMerge BenchmarkVisualizeMergeCommand `command:"visualize-merge" description:"Merge multiple result directories into a single visualization"`
 	Timeline       BenchmarkTimelineCommand       `command:"timeline" description:"Generate just the request-timeline view (one bar per request) from a request data directory"`
@@ -13,7 +12,6 @@ type BenchmarkCommands struct {
 
 func (b *BenchmarkCommands) Init() {
 	b.Auto.BenchmarkAutoOptions = &BenchmarkAutoOptions{}
-	b.Throughput.BenchmarkThroughputOptions = &BenchmarkThroughputOptions{}
 	b.Visualize.BenchmarkVisualizeOptions = &BenchmarkVisualizeOptions{}
 	b.VisualizeMerge.BenchmarkVisualizeMergeOptions = &BenchmarkVisualizeMergeOptions{}
 	b.Timeline.BenchmarkTimelineOptions = &BenchmarkTimelineOptions{}

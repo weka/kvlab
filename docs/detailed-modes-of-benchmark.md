@@ -9,12 +9,11 @@ alternative modes. Defaults below are those of the binary; run
 Contents: [1. Varying a real-time replay](#1-varying-a-real-time-replay) |
 [2. Fixed-pool replay](#2-fixed-pool-replay) |
 [3. Synthetic and dataset modes](#3-synthetic-and-dataset-modes) |
-[4. Throughput command](#4-throughput-command) |
-[5. Eval command](#5-eval-command) |
-[6. Report commands](#6-report-commands) |
-[7. Helm values](#7-helm-values)
+[4. Eval command](#4-eval-command) |
+[5. Report commands](#5-report-commands) |
+[6. Helm values](#6-helm-values)
 
-Command tree: `benchmark` (`auto`, `throughput`, `visualize`, `visualize-merge`,
+Command tree: `benchmark` (`auto`, `visualize`, `visualize-merge`,
 `timeline`) and `eval` (`simple-tool`). Global options (all
 commands): `--stderr-logs`, `--log-format text|json`, `--log-http-requests`,
 `--json-output`, `--tmp-dir`.
@@ -208,38 +207,13 @@ no `--series`/`--admit-every`) start and max series default to N. Defaults
 `--max-output-tokens` to 32000. Per-run stamping (`--replay-no-stamp`),
 `--limit-context` and `--replay-stop-at-low-concurrency` apply.
 
-## 4. Throughput command
-
-`kvlab benchmark throughput` measures three phases on the same prompts: cold
-prefill, warm prefill and decode. It answers "what are this endpoint's raw
-prefill and decode rates at concurrency C".
-
-```
-kvlab benchmark throughput --models http://YOUR-LLM-HOST:8000 \
-  --starting-concurrency 16 --decode-tokens 1000
-```
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `--models` | required | Models to benchmark; repeatable. |
-| `--starting-concurrency` | 16 | Concurrency C for all phases (and the first sweep level). |
-| `--cold-prefill-concurrency` | 0 | Separate concurrency for the cold phase only (0 = C). |
-| `--series-per-concurrency` | 1 | Total series = C times this. |
-| `--decode-tokens` | 1000 | `max_tokens` for the decode phase. |
-| `--tokens` | 100000 | Truncate the embedded doc to this many tokens; `--docs-dir` uses your own. |
-| `--auto-sweep` | false | Double concurrency from `--starting-concurrency` until decode rate plateaus. |
-| `--max-concurrency` | 64 | Upper bound of the sweep. |
-| `--sweep-improvement-threshold` | 0.05 | Stop when decode-rate improvement falls below this fraction. |
-| `--high-series-check N` | 0 (off) | After the main run, measure warm prefill at N series. |
-| `--timeout`, `--question` | | Run limit; question text. |
-
-## 5. Eval command
+## 4. Eval command
 
 `kvlab eval simple-tool` evaluates tool-calling: the model must drive an increment tool through a chain of
 calls. `--model` (required, any model spec) and `--target` (default 10, number of
 tool calls in the chain).
 
-## 6. Report commands
+## 5. Report commands
 
 - `benchmark visualize <dir>`: `report.html` from a results directory.
   `--timeline`, `--overwrite`, `--max-elapsed` (drop records past an elapsed
@@ -251,7 +225,7 @@ tool calls in the chain).
   `--max-elapsed`, `--concurrency`.
 - `benchmark timeline <dir> -o timeline.html`: just the timeline view.
 
-## 7. Helm values
+## 6. Helm values
 
 Run-shape values in `chart/kvlab/values.yaml`, grouped by what they select. Values
 left empty are not passed, so the binary's defaults apply.

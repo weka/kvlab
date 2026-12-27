@@ -2,32 +2,6 @@ package cli
 
 import "time"
 
-// BenchmarkThroughputOptions contains options for the benchmark throughput subcommand
-type BenchmarkThroughputOptions struct {
-	DocsDir                string   `long:"docs-dir" description:"Documentation directory (default: use built-in benchmark doc)" env:"BENCHMARK_DOCS_DIR"`
-	CorpusASCII            string   `long:"corpus-ascii" choice:"true" choice:"false" default:"true" optional:"yes" optional-value:"true" description:"Rewrite the prompt corpus (built-in doc or --docs-dir) to printable ASCII before any prompt is cut from it: curly quotes, dashes, ellipsis and odd spaces to their ASCII forms, accented letters to their base letter (NFKD, marks dropped), ligatures spelled out, everything else (other scripts, symbols, control and bidi characters) dropped. ON by default: models sometimes answer a non-ASCII character by sampling a vocabulary token whose bytes are U+FFFD, which --verify then counts as a garbled response. Every system, tool-description and message text is cut from this corpus, so all of it is covered; content stays deterministic per seed. --corpus-ascii=false sends the corpus as is." env:"BENCHMARK_CORPUS_ASCII"`
-	Tokens                 int      `long:"tokens" description:"Truncate embedded doc to this many tokens (max 305465)" default:"100000" env:"BENCHMARK_TOKENS"`
-	Models                 []string `long:"models" description:"Models to benchmark (can be specified multiple times)" required:"yes"`
-	StartingConcurrency    int      `long:"starting-concurrency" description:"Concurrency level C for all phases (also the first sweep level)" default:"16" env:"BENCHMARK_STARTING_CONCURRENCY"`
-	ColdPrefillConcurrency int      `long:"cold-prefill-concurrency" description:"Concurrency for the cold prefill phase only (0 = use --starting-concurrency). Lets cold prefill run at a different rate than the warm/decode phases." default:"0" env:"BENCHMARK_COLD_PREFILL_CONCURRENCY"`
-	SeriesPerConcurrency   int      `long:"series-per-concurrency" description:"Series multiplier: total series = C * this" default:"1" env:"BENCHMARK_SERIES_PER_CONCURRENCY"`
-	DecodeTokens           int      `long:"decode-tokens" description:"max_tokens for the decode phase (phase 3)" default:"1000" env:"BENCHMARK_DECODE_TOKENS"`
-	Timeout                string   `long:"timeout" description:"Maximum duration (e.g. 10m)" env:"BENCHMARK_TIMEOUT"`
-	Question               string   `long:"question" description:"Question to ask" env:"BENCHMARK_QUESTION"`
-
-	// Sweep mode flags
-	AutoSweep                 bool    `long:"auto-sweep" description:"Sweep concurrency from --starting-concurrency upward (doubling) until decode rate plateaus"`
-	MaxConcurrency            int     `long:"max-concurrency" description:"Upper bound for sweep" default:"64" env:"BENCHMARK_MAX_CONCURRENCY"`
-	SweepImprovementThreshold float64 `long:"sweep-improvement-threshold" description:"Stop sweep when decode-rate improvement falls below this fraction (e.g. 0.05 = 5%)" default:"0.05" env:"BENCHMARK_SWEEP_IMPROVEMENT_THRESHOLD"`
-
-	// Auxiliary high-series warm prefill check
-	HighSeriesCheck int `long:"high-series-check" description:"After main run, measure warm prefill at this series count (0 = disabled). Upfills the existing series pool, cold-primes the new GUIDs, then measures warm prefill only." default:"0" env:"BENCHMARK_HIGH_SERIES_CHECK"`
-
-	Args struct {
-		Question string `positional-arg-name:"question" description:"Question to ask (overrides --question)"`
-	} `positional-args:"yes"`
-}
-
 // BenchmarkAutoOptions contains options for the benchmark auto subcommand
 type BenchmarkAutoOptions struct {
 	DocsDir                     string   `long:"docs-dir" description:"Documentation directory to embed (default: use built-in benchmark doc)" env:"BENCHMARK_DOCS_DIR"`

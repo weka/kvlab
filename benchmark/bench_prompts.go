@@ -74,26 +74,6 @@ func readDirectoryContentsRecursive(dirPath string) (string, error) {
 	return result.String(), nil
 }
 
-// GetModelDisplayName extracts the display name (alias) from a model string.
-// For dynamic models with alias parameter, returns the alias; otherwise returns the full model string.
-func GetModelDisplayName(modelStr string) string {
-	return getModelDisplayName(modelStr)
-}
-
-// getModelDisplayName extracts the display name (alias) from a model string
-// For dynamic models with alias parameter, returns the alias; otherwise returns the full model string
-func getModelDisplayName(modelStr string) string {
-	// Check if this is a dynamic model with alias
-	if llm.IsDynamicModel(modelStr) {
-		config, err := llm.ParseDynamicModel(modelStr)
-		if err == nil && config.Alias != "" {
-			return config.Alias
-		}
-	}
-	// For all other cases (non-dynamic, or dynamic without alias), return the full model string
-	return modelStr
-}
-
 // stampDocsWithGUID replaces len(guid) bytes every 768 bytes throughout the document
 // to ensure no cross-series token sharing in KV cache. Each stamp starts on a
 // rune boundary, and the continuation bytes of a rune it cuts into at its end
@@ -341,9 +321,4 @@ func runSingleRequest(ctx context.Context, model, cachedPrompt, question string,
 	}
 
 	return metrics
-}
-
-func generateGUID() string {
-	// Import is at the top of the file
-	return time.Now().Format("20060102-150405") + "-" + fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
 }

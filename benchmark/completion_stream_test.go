@@ -250,83 +250,6 @@ func TestWarmTokensIncludeServerCache(t *testing.T) {
 	}
 }
 
-func TestDecodeRateFromDelta(t *testing.T) {
-	cases := []struct {
-		name               string
-		warmOutputTokens   int
-		decodeOutputTokens int
-		warmWall           time.Duration
-		decodeWall         time.Duration
-		wantApprox         float64 // expected value; 0 means expect exactly 0
-		wantZero           bool
-	}{
-		{
-			name:               "basic case",
-			warmOutputTokens:   4,   // 4 requests * 1 token each (warm phase max_tokens=1)
-			decodeOutputTokens: 400, // 4 requests * ~100 tokens each
-			warmWall:           1 * time.Second,
-			decodeWall:         2 * time.Second,
-			// (400 - 4) / 1.0 = 396
-			wantApprox: 396,
-		},
-		{
-			name:               "net tokens <= 0 yields zero",
-			warmOutputTokens:   100,
-			decodeOutputTokens: 100,
-			warmWall:           1 * time.Second,
-			decodeWall:         2 * time.Second,
-			wantZero:           true,
-		},
-		{
-			name:               "decodeWall == warmWall yields zero",
-			warmOutputTokens:   4,
-			decodeOutputTokens: 400,
-			warmWall:           2 * time.Second,
-			decodeWall:         2 * time.Second,
-			// dt == 0, decodeRateFromDelta returns 0
-			wantZero: true,
-		},
-		{
-			name:               "decodeWall < warmWall yields zero",
-			warmOutputTokens:   4,
-			decodeOutputTokens: 400,
-			warmWall:           3 * time.Second,
-			decodeWall:         2 * time.Second,
-			// dt < 0, decodeRateFromDelta returns 0
-			wantZero: true,
-		},
-		{
-			name:               "large pool",
-			warmOutputTokens:   64,     // 64 requests * 1 token each
-			decodeOutputTokens: 256000, // 64 requests * ~4000 tokens each
-			warmWall:           5 * time.Second,
-			decodeWall:         10 * time.Second,
-			// (256000 - 64) / 5.0 = 51187.2
-			wantApprox: 51187.2,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := decodeRateFromDelta(tc.warmOutputTokens, tc.decodeOutputTokens, tc.warmWall, tc.decodeWall)
-			if tc.wantZero {
-				if got != 0 {
-					t.Errorf("expected 0, got %f", got)
-				}
-				return
-			}
-			// Allow 0.01% relative tolerance for floating-point.
-			diff := got - tc.wantApprox
-			if diff < 0 {
-				diff = -diff
-			}
-			if tc.wantApprox > 0 && diff/tc.wantApprox > 0.0001 {
-				t.Errorf("got %f, want ~%f (diff %f)", got, tc.wantApprox, diff)
-			}
-		})
-	}
-}
-
 func TestTokenTotalsServerCached(t *testing.T) {
 	s := newCompletionStream(50)
 	s.Add(completionRecord{completedAt: time.Now(), inputTokens: 500, cachedTokens: 100})
@@ -337,43 +260,6 @@ func TestTokenTotalsServerCached(t *testing.T) {
 	tt := s.TokenTotals()
 	if tt.cached != 350 {
 		t.Errorf("cached = %d, want 350", tt.cached)
-	}
-}
-
-func TestEffectiveColdPrefillConcurrency(t *testing.T) {
-	cases := []struct {
-		name     string
-		general  int
-		override int
-		want     int
-	}{
-		{
-			name:     "override 0 returns general",
-			general:  16,
-			override: 0,
-			want:     16,
-		},
-		{
-			name:     "positive override returns override",
-			general:  16,
-			override: 4,
-			want:     4,
-		},
-		{
-			name:     "negative override returns general",
-			general:  16,
-			override: -1,
-			want:     16,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := effectiveColdPrefillConcurrency(tc.general, tc.override)
-			if got != tc.want {
-				t.Errorf("effectiveColdPrefillConcurrency(%d, %d) = %d, want %d", tc.general, tc.override, got, tc.want)
-			}
-		})
 	}
 }
 
