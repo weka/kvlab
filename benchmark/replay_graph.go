@@ -1,6 +1,6 @@
 package benchmark
 
-// Content of a router replay.
+// Content of a router replay and of the synthetic mode.
 //
 // Every prompt is a list of node definitions forming one tree,
 //
@@ -233,6 +233,10 @@ type graphOwners struct {
 	mu      sync.Mutex
 	holders []graphHolder
 	blocks  map[uint64]blockOwner
+	// synthetic says the sessions were generated, from seed: a contamination
+	// report then has no file indices to give.
+	synthetic bool
+	seed      int64
 }
 
 // uuidHolder is what a contamination report says about a session: enough to
@@ -653,6 +657,9 @@ func (g *graphSession) prompt(req RouterReplayRequest, stamp string, sz replaySi
 	p.answerText = answerText(p.answer)
 	p.overrun = max(0, len(p.answerText)-int(float64(maxTokens)/idTokens*float64(graphIDBytes)))
 	addQuery(p.query)
+	if req.cacheTail {
+		p.msgs[len(p.msgs)-1].cacheControl = "ephemeral"
+	}
 	p.blocks = w.blocks
 	return p
 }

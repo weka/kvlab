@@ -19,7 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/weka/kvlab/config"
 	"github.com/weka/kvlab/llm"
 )
@@ -31,12 +30,8 @@ const hotGateFanoutMultiplier = 8
 
 // AutoBenchmarkConfig holds configuration for the auto benchmark mode.
 type AutoBenchmarkConfig struct {
-	DocsDir                   string
-	DocsContent               string   // Pre-loaded documentation content (used instead of DocsDir when set)
-	CorpusASCII               bool     // rewrite the loaded corpus with NormalizeCorpusASCII before any prompt is cut from it
 	Model                     string   // single model (legacy); prefer Models
 	Models                    []string // multi-model; takes priority over Model
-	Question                  string
 	Timeout                   time.Duration
 	MaxSeries                 int           // safety cap, default 64
 	StartSeries               int           // initial series count, default 1
@@ -69,24 +64,21 @@ type AutoBenchmarkConfig struct {
 	RequestTimeout            time.Duration // per-request timeout (default 5m): the overall safety net
 	TTFTTimeout               time.Duration // replay: no first token within this fails the request (kind ttft); 0 = off
 	StreamIdleTimeout         time.Duration // replay: no new chunk for this after the first token fails it (kind idle); 0 = off
-	Step                      int           // 0=disabled; token step size for prefix growth per request
-	StepStartingTokens        int           // 0=start at Step; initial prefix token size for each series when Step > 0
-	Tokens                    int           // upper bound on per-request prompt tokens (caps Step growth and DocsDir source). 0 = bounded only by len(fullDocs)/4.
-	SharedPrefixPerSeries     int           // 0=disabled; N series share same doc prefix
+	Step                      int           // synthetic: tokens each turn adds; 0 = one prompt of Tokens, resent
+	StepStartingTokens        int           // synthetic: first prompt of a session; 0 = Step
+	Tokens                    int           // synthetic: largest prompt
+	SharedPrefixPerSeries     int           // synthetic: sessions that share one system prompt; 0 = none do
 	GlobalCacheHitRateTarget  float64       // 0=disabled; block new series until global hit rate >= this
-	MaxOutputTokens           int           // 0=use model spec default; override max_tokens for all requests
-	// ExhaustSessions: when Step > 0 and a series' grown prefix reaches the
-	// token cap, recycle the slot with a fresh session GUID instead of
-	// pinning at 100% cache. The same goroutine continues with a new
-	// seriesGUID, stepCurrentTokens reset to Step, and isFirstRequest=true
-	// (cold). Naturally maintains GlobalCacheHitRateTarget by mixing fresh
-	// sessions in as old ones retire. Requires Step > 0.
+	MaxOutputTokens           int           // caps every request's max_tokens; synthetic: the reply size, 0 = synthOutputTokens
+	// ExhaustSessions: a synthetic session whose prompt has reached Tokens is
+	// replaced by a new one. Without it the session resends its last prompt,
+	// which keeps the working set fixed. Requires Step.
 	ExhaustSessions bool
 
 	// Dataset-replay mode. When FromDataset != "", each series replays one
-	// conversation from the dataset instead of running the synthetic request
-	// loop. The synthetic --step / --shared-prefix-per-series / --docs-dir
-	// knobs are ignored in this mode.
+	// conversation from the dataset instead of generated sessions. The
+	// synthetic --step / --shared-prefix-per-series knobs are ignored in this
+	// mode.
 	FromDataset  string // short name, e.g. "hermes-lambda"
 	ReplaySeries int    // number of conversations to replay (0 = whole dataset)
 	// ReplayMaxRequestsPerSession truncates each replayed session to its first
@@ -292,7 +284,7 @@ type AutoBenchmarkConfig struct {
 	// --live-port is off. Every live hook is nil-safe.
 	liveArm *liveArm
 
-	// Tree-aware router replay. When set, instead of synthetic prompts
+	// Tree-aware router replay. When set, instead of generated sessions
 	// or hermes-style flat conversations, the benchmark replays a tree of
 	// CLI sessions captured by the router (see `kvlab router
 	// replay-prepare`). Each series = one session; within a session,
@@ -303,9 +295,8 @@ type AutoBenchmarkConfig struct {
 	// streamed off disk through a small bounded channel — the producer
 	// reads only as fast as workers consume, keeping memory bounded
 	// regardless of file size.
-	RouterReplayFile   string
-	RouterReplayRoles  string             // comma list of roles to include; empty = all
-	routerReplayHeader RouterReplayHeader // header parsed from line 1, populated at startup
+	RouterReplayFile  string
+	RouterReplayRoles string // comma list of roles to include; empty = all
 	// RouterReplaySeriesIndices, when non-nil, restricts replay to the given
 	// 0-based session line indices (i.e. the Nth line after the header, N=0
 	// being the first session). Populated from --replay-series-indices or
@@ -326,7 +317,7 @@ type AutoBenchmarkConfig struct {
 	// the rule it feeds.
 	VerifyForceEOS bool
 
-	// Dry-run mode (router replay only): skip HTTP, drive with synthetic timing.
+	// Dry-run mode (router replay and synthetic): skip HTTP, drive with synthetic timing.
 	DryRun          bool
 	DryRunColdTPS   int
 	DryRunWarmTPS   int
@@ -446,16 +437,9 @@ type requestDataRecord struct {
 
 	LocalCacheRatio float64 `json:"local_cache_ratio"`
 
-	// Full prompt/response/raw-tail for failed requests only (omitted on success to avoid bloat)
-	PromptText      string `json:"prompt_text,omitempty"`
-	Question        string `json:"question,omitempty"`
-	ResponseText    string `json:"response_text,omitempty"`
-	RawResponseTail string `json:"raw_response_tail,omitempty"`
-
-	// UUID validation (router-replay --verify only). The three
+	// UUID validation (--verify only). The three
 	// counts are always populated (0 when the feature is off); the raw detail
-	// lists are populated ONLY on a miss or a leak (mirrors the
-	// failed-request-only policy above — avoid bloating every row).
+	// lists are populated ONLY on a miss or a leak, to keep rows small.
 	UUIDExpected     int      `json:"uuid_expected"`
 	UUIDFound        int      `json:"uuid_found"`
 	UUIDLeaked       int      `json:"uuid_leaked"`
@@ -1305,7 +1289,7 @@ type autoState struct {
 	lastErrorPrintNs atomic.Int64
 
 	// Replay-mode: number of conversations fully walked (one increment per
-	// completed Conversation, regardless of turn count). Zero in synthetic mode.
+	// completed Conversation, regardless of turn count).
 	seriesReplayCompleted atomic.Int64
 	// sessionsStarted numbers router-replay sessions as they start (their
 	// SessionRun); its value is how many have started.
@@ -1318,7 +1302,7 @@ type autoState struct {
 	// which spuriously fired on low overall error counts.
 	consecutiveFailures atomic.Int64
 
-	// Replay-mode queue (nil in synthetic mode). Set once at startup and read
+	// Dataset-replay queue (nil in the other modes). Set once at startup and read
 	// by updateSnap; the queue itself has its own mutex for Pull/Remaining.
 	replay *replayQueue
 
@@ -1344,7 +1328,7 @@ type autoState struct {
 	decode *decodeRate
 
 	// Content-level cache estimator (*cacheEstimator) that estimates repeated
-	// (warm) prompt tokens client-side across all modes (synthetic/step/replay).
+	// (warm) prompt tokens client-side across all modes (synthetic and replay).
 	// Its Ratio() drives the cold/warm split and gcache display, replacing the
 	// coarse per-request bucketing (which trends to 100% warm by construction
 	// in replay, and misses partial reuse in --step growth).
@@ -1923,7 +1907,7 @@ func renderModelOneLiner(snap *displaySnapshot) string {
 	// Replay progress is prefixed when a replay queue is active, so the user
 	// always sees how much of the dataset is left regardless of --total caps.
 	replayPrefix := ""
-	if snap.replayTotal > 0 {
+	if snap.replayTotal > 0 || snap.sessionsStarted > 0 {
 		replayPrefix = fmt.Sprintf("replay=%d/%d(queue=%d,active=%d) ",
 			snap.replayCompleted, snap.replayTotal, snap.replayRemaining, snap.replayActive)
 		if snap.seriesRetired > 0 {
@@ -1934,9 +1918,13 @@ func renderModelOneLiner(snap *displaySnapshot) string {
 			// Router replay counts sessions, never workers: active now,
 			// started and ended so far, and how many of the ended were not
 			// replaced (--ttft-retire).
-			replayPrefix = fmt.Sprintf("sessions=%d(started=%d,ended=%d,unreplaced=%d,corpus=%d) ",
+			corpus := ""
+			if snap.replayTotal > 0 { // generated sessions have no end
+				corpus = fmt.Sprintf(",corpus=%d", snap.replayTotal)
+			}
+			replayPrefix = fmt.Sprintf("sessions=%d(started=%d,ended=%d,unreplaced=%d%s) ",
 				snap.sessionsStarted-snap.replayCompleted, snap.sessionsStarted, snap.replayCompleted,
-				snap.seriesRetired, snap.replayTotal)
+				snap.seriesRetired, corpus)
 		}
 		if snap.decodeOn {
 			replayPrefix += fmt.Sprintf("dec=%.1ft/s ", snap.decodeRate)
@@ -2096,13 +2084,11 @@ func printMultiModelSummary(results []modelBenchmarkResult) {
 }
 
 // runSingleModelBenchmark executes the full auto benchmark for one model.
-// fullDocs is the pre-loaded documentation string.
 // snapCh receives display snapshots; modelIndex identifies this model in the display.
 // SIGINT handling is NOT performed here — the orchestrator owns benchCtx cancellation.
 func runSingleModelBenchmark(
 	benchCtx context.Context,
 	cfg AutoBenchmarkConfig,
-	fullDocs string,
 	snapCh chan<- modelSnapshotUpdate,
 	modelIndex int,
 	// rdw is the already-open per-request JSONL writer for this model, or nil
@@ -2362,7 +2348,7 @@ func runSingleModelBenchmark(
 	// Dead-series capture rides on the request dump (any mode keeps the
 	// garbage exchanges it builds on) and covers the router-replay poster,
 	// the one path that carries the bytes and the instance history.
-	if cfg.RouterReplayFile != "" {
+	if cfg.FromDataset == "" {
 		st.repro = newReproCapture(cfg.dumper, cfg.Model, cfg.ReproMax, cfg.ReproCapture)
 	}
 	if sampler := startVLLMMetricsSampler(benchCtx, cfg.Model, cfg.VLLMMetricsURLs, st.datasetTracker, rdw); sampler != nil {
@@ -2377,7 +2363,7 @@ func runSingleModelBenchmark(
 		st.hotGate = newConcurrencyGate(cfg.HotSeriesConcurrency*hotGateFanoutMultiplier, !cfg.FIFOGateOrder)
 	}
 
-	// Single unconditional content-level estimator for all modes (synthetic/step/replay).
+	// Single unconditional content-level estimator for all modes (synthetic and replay).
 	st.estimator = newCacheEstimator(cfg.CacheSimChunkBytes)
 
 	termChan := make(chan autoTermReason, 1)
@@ -2453,42 +2439,25 @@ func runSingleModelBenchmark(
 			shortModelName(cfg.Model), st.replay.Total())
 	}
 
-	// Tree-aware router replay. Each model opens its own stream over the
-	// replay file — sessions stream through a small bounded channel so
-	// memory stays flat regardless of file size. (Two models running
-	// concurrently both open the file; that's fine, each gets its own
-	// independent producer.)
-	if cfg.RouterReplayFile != "" {
-		stream, err := openRouterReplayStream(cfg.RouterReplayFile, routerReplayStreamOpts{
-			ChanCap:               8,
-			SessionLimit:          cfg.ReplaySeries,
-			AllowedIndices:        cfg.RouterReplaySeriesIndices,
-			Reuse:                 cfg.ReplayReuseSessions,
-			MaxRequestsPerSession: cfg.ReplayMaxRequestsPerSession,
-			Strategy:              cfg.ReplayStrategy,
-			From:                  cfg.ReplayFrom,
-		})
+	// Sessions from the replay file or generated ones. Each model opens its own
+	// stream, and sessions pass through a small bounded channel, so memory
+	// stays flat regardless of file size.
+	if cfg.FromDataset == "" {
+		stream, err := openSessions(cfg, 8)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[auto][%s] open router-replay file: %v\n",
+			fmt.Fprintf(os.Stderr, "[auto][%s] open sessions: %v\n",
 				shortModelName(cfg.Model), err)
 			return autoBenchmarkResult{termReason: termReasonError, elapsed: time.Since(startTime)}
 		}
 		st.routerReplay = stream
 		defer stream.Close()
-		fmt.Fprintf(os.Stderr, "[auto][%s] router-replay streaming %d sessions (chan cap=8)\n",
-			shortModelName(cfg.Model), stream.Total())
+		if cfg.RouterReplayFile != "" {
+			fmt.Fprintf(os.Stderr, "[auto][%s] router-replay streaming %d sessions (chan cap=8)\n",
+				shortModelName(cfg.Model), stream.Total())
+		}
 	}
 
-	// Group GUIDs for shared-prefix-per-series: groupIdx → groupGUID
-	groupGUIDs := make(map[int]string)
-	var groupGUIDsMu sync.Mutex
-
-	// groupPrimed tracks which groups have had their first cold start complete.
-	// Once primed, subsequent series in the same group share the cached prefix — not truly cold.
-	groupPrimed := make(map[int]bool)
-	var groupPrimedMu sync.Mutex
-
-	spawnSeries := func(seriesGUID string, seriesNum int) {
+	spawnSeries := func(seriesNum int) {
 		// Derive hot-pool membership from the 1-based series index.
 		isHot := cfg.HotSeriesConcurrency > 0 && seriesNum <= cfg.HotSeriesConcurrency
 		workerGate := st.gate
@@ -2496,8 +2465,6 @@ func runSingleModelBenchmark(
 			workerGate = st.hotGate
 		}
 
-		// Replay-mode worker: ignore seriesGUID/seriesNum and synthetic
-		// group mechanics — the replay loop re-derives them per conversation.
 		if st.replay != nil {
 			seriesWg.Add(1)
 			st.activeReplayWorkers.Add(1)
@@ -2512,350 +2479,17 @@ func runSingleModelBenchmark(
 			}()
 			return
 		}
-		if st.routerReplay != nil {
-			seriesWg.Add(1)
-			st.activeReplayWorkers.Add(1)
-			go func() {
-				defer seriesWg.Done()
-				defer st.activeReplayWorkers.Add(-1)
-				runRouterReplaySeriesLoop(withSlot(benchCtx, seriesNum, isHot), cfg, st, rdw, st.routerReplay, replayPicker, updateSnap, workerGate)
-			}()
-			return
-		}
-
-		// Compute group GUID for shared-prefix feature
-		var groupGUID string
-		if cfg.SharedPrefixPerSeries > 0 {
-			groupIdx := (seriesNum - 1) / cfg.SharedPrefixPerSeries
-			groupGUIDsMu.Lock()
-			if guid, ok := groupGUIDs[groupIdx]; ok {
-				groupGUID = guid
-			} else {
-				groupGUID = uuid.New().String()
-				groupGUIDs[groupIdx] = groupGUID
-			}
-			groupGUIDsMu.Unlock()
-		}
-
 		seriesWg.Add(1)
+		st.activeReplayWorkers.Add(1)
 		go func() {
 			defer seriesWg.Done()
-
-			useShared := cfg.SharedPrefixPerSeries > 0
-			var cachedPrompt string
-			var stepCurrentTokens int
-			stepDone := cfg.Step == 0
-			if stepDone {
-				cachedPrompt = buildSeriesPrompt(fullDocs, seriesGUID, groupGUID, 0, useShared)
-			} else {
-				stepCurrentTokens = cfg.StepStartingTokens
-				if stepCurrentTokens <= 0 {
-					stepCurrentTokens = cfg.Step
-				}
-			}
-			isFirstRequest := true
-			var coldStartTTFT time.Duration
-			// turnNum is this instance's own 1-based request counter --
-			// requestNum (below) counts the whole run, not this session, and
-			// resets to 0 whenever ExhaustSessions recycles seriesGUID (a new
-			// instance under the same series_num), mirroring what CycleNum
-			// means on the router-replay path (replay.go's requestDataRecord.Turn).
-			var turnNum int
-
-			var endpointOverride string
-			if endpointRouter != nil {
-				endpointOverride = endpointRouter.EndpointForSeries(seriesNum)
-			}
-
-			for {
-				select {
-				case <-benchCtx.Done():
-					return
-				default:
-				}
-
-				// Check --total limit before emitting
-				if cfg.Total > 0 && st.totalEmitted.Load() >= int64(cfg.Total) {
-					return
-				}
-				st.totalEmitted.Add(1)
-
-				readyAt := time.Now()
-				if isFirstRequest {
-					if err := workerGate.AcquireCold(benchCtx); err != nil {
-						return
-					}
-				} else {
-					if err := workerGate.Acquire(benchCtx); err != nil {
-						return
-					}
-				}
-				sentAt := time.Now()
-
-				requestNum := int(st.totalCompleted.Load()) + 1
-				turnNum++
-				reqTimeout := cfg.RequestTimeout
-				if reqTimeout == 0 {
-					reqTimeout = 5 * time.Minute
-				}
-				reqCtx, reqCancel := context.WithTimeout(benchCtx, reqTimeout)
-				var prompt string
-				if stepDone {
-					prompt = cachedPrompt
-				} else {
-					prompt = buildSeriesPrompt(fullDocs, seriesGUID, groupGUID, stepCurrentTokens, useShared)
-				}
-				ratio := st.estimator.Observe(prompt + "\x00" + cfg.Question)
-				liveTok := st.live.begin(seriesNum, turnNum, seriesGUID, slotInfo{N: seriesNum, Hot: isHot}, readyAt)
-				st.live.sent(liveTok, sentAt)
-				metrics := runSingleRequest(reqCtx, cfg.Model, prompt, cfg.Question,
-					requestNum, seriesNum, 0, seriesGUID, endpointOverride, cfg.MaxOutputTokens)
-				reqCancel()
-
-				workerGate.Release()
-
-				// Active-dataset snapshot: latest full prompt tokens for this
-				// slot, BEFORE any recycle below so the retiring session's last
-				// response can't repopulate the reset slot.
-				if metrics.Error == nil {
-					st.datasetTracker.Update(seriesNum,
-						int64(metrics.UsageData.InputTokens.Count+metrics.UsageData.CachedTokens.Count))
-				}
-
-				if !stepDone {
-					maxDocTokens := len(fullDocs) / 4
-					if cfg.Tokens > 0 && cfg.Tokens < maxDocTokens {
-						maxDocTokens = cfg.Tokens
-					}
-					stepCurrentTokens += cfg.Step
-					if stepCurrentTokens >= maxDocTokens {
-						if cfg.ExhaustSessions {
-							seriesGUID = uuid.New().String()
-							stepCurrentTokens = cfg.StepStartingTokens
-							if stepCurrentTokens <= 0 {
-								stepCurrentTokens = cfg.Step
-							}
-							isFirstRequest = true
-							coldStartTTFT = 0
-							turnNum = 0
-							st.datasetTracker.Reset(seriesNum)
-						} else {
-							cachedPrompt = buildSeriesPrompt(fullDocs, seriesGUID, groupGUID, maxDocTokens, useShared)
-							stepDone = true
-						}
-					}
-				}
-
-				if cfg.PrintResponses {
-					st.printMu.Lock()
-					ttftStr := formatDur(metrics.TimeToFirstToken)
-					if metrics.Error != nil {
-						fmt.Printf("\n\u2501\u2501\u2501 [%s] s%d r%d TTFT:%s ERROR: %v \u2501\u2501\u2501\n",
-							shortModelName(cfg.Model), seriesNum, requestNum, ttftStr, metrics.Error)
-					} else {
-						fmt.Printf("\n\u2501\u2501\u2501 [%s] s%d r%d TTFT:%s total:%s in:%d out:%d \u2501\u2501\u2501\n%s\n",
-							shortModelName(cfg.Model), seriesNum, requestNum, ttftStr,
-							formatDur(metrics.TotalResponseTime),
-							metrics.UsageData.InputTokens.Count, metrics.UsageData.OutputTokens.Count,
-							metrics.Response)
-					}
-					st.printMu.Unlock()
-				}
-
-				isCold := isFirstRequest
-				isFirstRequest = false
-
-				// Group mechanics: if shared-prefix is enabled, only the first series in a group
-				// to complete its first request is truly cold. Subsequent series in the same group
-				// share identical prefix bytes already cached by the group's first series.
-				if isCold && cfg.SharedPrefixPerSeries > 0 {
-					groupIdx := (seriesNum - 1) / cfg.SharedPrefixPerSeries
-					groupPrimedMu.Lock()
-					alreadyPrimed := groupPrimed[groupIdx]
-					if !alreadyPrimed {
-						groupPrimed[groupIdx] = true
-					}
-					groupPrimedMu.Unlock()
-					if alreadyPrimed {
-						isCold = false
-					}
-				}
-
-				if isCold && metrics.Error == nil {
-					st.coldStartTTFTCount.Add(1)
-					if metrics.TimeToFirstToken > 0 {
-						coldStartTTFT = metrics.TimeToFirstToken
-						st.earlyColdMu.Lock()
-						if len(st.earlyColdTTFTs) < maxEarlyCold {
-							st.earlyColdTTFTs = append(st.earlyColdTTFTs, metrics.TimeToFirstToken)
-						}
-						st.earlyColdMu.Unlock()
-					}
-				}
-
-				isErr := metrics.Error != nil
-				explicitCache := metrics.UsageData.CachedTokens.Count > 0
-
-				earlyColdBaseline := st.earlyColdStartTTFT()
-
-				st.mu.Lock()
-				curConc := st.concurrency
-				st.mu.Unlock()
-				if curConc < 1 {
-					curConc = 1
-				}
-				recentColdBaseline := st.stream.RecentColdTTFT(curConc)
-				if recentColdBaseline == 0 {
-					recentColdBaseline = coldStartTTFT
-				}
-
-				var implicitCache bool
-				if recentColdBaseline > 0 {
-					hitThresh := time.Duration(float64(recentColdBaseline) * cfg.TTFTHitThreshold)
-					implicitCache = !isCold && metrics.TimeToFirstToken > 0 &&
-						metrics.TimeToFirstToken <= hitThresh
-				}
-
-				ttftDegraded := earlyColdBaseline > 0 && metrics.TimeToFirstToken > 0 &&
-					metrics.TimeToFirstToken >= earlyColdBaseline*time.Duration(cfg.TTFTDegradationFactor)
-				if ttftDegraded {
-					st.ttftDegradedCount.Add(1)
-				}
-
-				// The SERVER'S OWN ANSWER WINS wherever it exists.
-				//
-				// It did not. cacheHit was the TTFT heuristic alone, and explicitCache was
-				// recorded in a separate column that nothing consulted — so a request the
-				// server said reused 90k of a 100k prompt was written down as a miss because
-				// its first token was not fast. Sampled on a live arm, 55% of the requests
-				// called misses had a non-zero cached_tokens. The heuristic exists for
-				// servers that report no usage at all; where usage exists it is a guess
-				// standing in front of a fact.
-				//
-				// And a hit is not really a boolean. The server reports HOW MANY tokens it
-				// reused, and a partial prefix hit — the normal case on agentic traffic — is
-				// neither a hit nor a miss. cacheHitRatio carries that; the boolean is kept
-				// only because the progress line and the report have always had one. Where
-				// the heuristic is all there is, a hit implies the whole prompt, so the ratio
-				// is 1.
-				usageReported := metrics.UsageData.InputTokens.Count+metrics.UsageData.CachedTokens.Count > 0
-				cacheHitRatio := 0.0
-				if usageReported {
-					cacheHitRatio = float64(metrics.UsageData.CachedTokens.Count) /
-						float64(metrics.UsageData.InputTokens.Count+metrics.UsageData.CachedTokens.Count)
-				}
-				cacheHit := explicitCache
-				if !usageReported {
-					cacheHit = !isCold && !ttftDegraded && implicitCache
-					if cacheHit {
-						cacheHitRatio = 1
-					}
-				}
-				if cacheHit && metrics.TimeToFirstToken > 0 {
-					st.earlyHitMu.Lock()
-					if len(st.earlyHitTTFTs) < maxEarlyHit {
-						st.earlyHitTTFTs = append(st.earlyHitTTFTs, metrics.TimeToFirstToken)
-					}
-					st.earlyHitMu.Unlock()
-				}
-				serverCacheConfirmed := explicitCache
-
-				if !isErr {
-					st.sglangTiers.add(metrics.CachedDetails, metrics.UsageData.InputTokens.Count)
-				}
-
-				// Write per-request data if configured, and feed the live view.
-				if rdw != nil || st.live != nil {
-					reqEnd := time.Now()
-					reqStart := reqEnd.Add(-metrics.TotalResponseTime)
-					errMsg := ""
-					if metrics.Error != nil {
-						errMsg = metrics.Error.Error()
-					}
-					rec := requestDataRecord{
-						StartTime:            reqStart,
-						EndTime:              reqEnd,
-						TTFT:                 float64(metrics.TimeToFirstToken.Milliseconds()),
-						ResponseMs:           float64(metrics.TotalResponseTime.Milliseconds()),
-						Model:                cfg.Model,
-						SeriesGUID:           seriesGUID,
-						SeriesNum:            seriesNum,
-						RequestNum:           requestNum,
-						Slot:                 seriesNum,
-						SlotHot:              isHot,
-						Retries429:           metrics.Retries429,
-						RetryWaitMs:          metrics.RetryWait.Milliseconds(),
-						ReadyMs:              readyAt.UnixMilli(),
-						SentMs:               sentAt.UnixMilli(),
-						Turn:                 turnNum,
-						CacheHit:             cacheHit,
-						CacheHitRatio:        cacheHitRatio,
-						ServerCacheConfirmed: serverCacheConfirmed,
-						IsColdStart:          isCold,
-						InputTokens:          metrics.UsageData.InputTokens.Count,
-						OutputTokens:         metrics.UsageData.OutputTokens.Count,
-						CachedTokens:         metrics.UsageData.CachedTokens.Count,
-						IsError:              isErr,
-						ErrorMessage:         errMsg,
-						ErrorKind:            errorKindOf(metrics.Error),
-						IsEmpty:              metrics.IsEmpty,
-						LocalCacheRatio:      ratio,
-					}
-					rec.applyKV(&metrics)
-					if rec.IsError || rec.IsEmpty {
-						rec.PromptText = metrics.CachedPrompt
-						rec.Question = metrics.Question
-						rec.ResponseText = metrics.Response
-						rec.RawResponseTail = metrics.RawResponseTail
-					}
-					if rdw != nil {
-						if writeErr := rdw.write(rec); writeErr != nil {
-							fmt.Fprintf(os.Stderr, "warning: failed to write request data: %v\n", writeErr)
-						}
-					}
-					st.live.complete(liveTok, rec)
-				}
-
-				st.stream.Add(completionRecord{
-					completedAt:          time.Now(),
-					ttft:                 metrics.TimeToFirstToken,
-					isError:              isErr,
-					isColdStart:          isCold,
-					cacheHit:             cacheHit,
-					serverCacheConfirmed: serverCacheConfirmed,
-					inputTokens:          metrics.UsageData.InputTokens.Count,
-					outputTokens:         metrics.UsageData.OutputTokens.Count,
-					cachedTokens:         metrics.UsageData.CachedTokens.Count,
-					localCacheRatio:      ratio,
-				})
-
-				st.totalCompleted.Add(1)
-				if metrics.Retries429 > 0 {
-					st.totalRetries429.Add(int64(metrics.Retries429))
-					st.totalRetryWaitNs.Add(int64(metrics.RetryWait))
-				}
-				if isErr {
-					st.totalErrors.Add(1)
-					st.errorKinds.add(errorKindOf(metrics.Error))
-					st.consecutiveFailures.Add(1)
-					if cfg.PrintErrorsThreshold > 0 && metrics.Error != nil {
-						nowNs := time.Now().UnixNano()
-						last := st.lastErrorPrintNs.Load()
-						if nowNs-last >= int64(cfg.PrintErrorsThreshold) &&
-							st.lastErrorPrintNs.CompareAndSwap(last, nowNs) {
-							fmt.Fprintf(os.Stderr, "[%s] error: %v\n",
-								shortModelName(cfg.Model), metrics.Error)
-						}
-					}
-				} else {
-					st.consecutiveFailures.Store(0)
-				}
-			}
+			defer st.activeReplayWorkers.Add(-1)
+			runRouterReplaySeriesLoop(withSlot(benchCtx, seriesNum, isHot), cfg, st, rdw, st.routerReplay, replayPicker, updateSnap, workerGate)
 		}()
 	}
 
 	for i := 0; i < cfg.StartSeries; i++ {
-		spawnSeries(uuid.New().String(), i+1)
+		spawnSeries(i + 1)
 	}
 
 	// Session-admission governor. Replaces the cache-target series scaler: load
@@ -2928,7 +2562,7 @@ func runSingleModelBenchmark(
 				st.allTimePeakSeries = next
 			}
 			st.mu.Unlock()
-			spawnSeries(uuid.New().String(), next)
+			spawnSeries(next)
 		}, func() {
 			st.mu.Lock()
 			defer st.mu.Unlock()
@@ -3210,7 +2844,7 @@ func runSingleModelBenchmark(
 					}
 					st.mu.Unlock()
 					for i := 0; i < newSeries-series; i++ {
-						spawnSeries(uuid.New().String(), series+i+1)
+						spawnSeries(series + i + 1)
 					}
 					st.stream.UpdateMaxKeep(maxInt(cfg.CacheWindowSize*2, 200))
 				} else {
@@ -3616,35 +3250,12 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 		cfg.MaxConsecutiveFailures = 512
 	}
 
-	// Load documentation once. Used by synthetic mode for prefix-growth and
-	// by tree-aware router replay for sizing per-request input. Hermes-style
-	// replay (cfg.FromDataset != "") doesn't need it — conversations carry
-	// their own content.
-	var fullDocs string
-	if cfg.FromDataset == "" {
-		fmt.Println("Loading documentation...")
-		if cfg.DocsContent != "" {
-			fullDocs = cfg.DocsContent
-		} else {
-			var err error
-			fullDocs, err = readDirectoryContents(cfg.DocsDir)
-			if err != nil {
-				return fmt.Errorf("failed to read docs directory: %w", err)
-			}
+	if !cfg.ReplayNoStamp && cfg.RunID == "" {
+		if err := applyRunSeed(&cfg); err != nil {
+			return err
 		}
-		// Replay content is cut from this corpus, so it must be valid UTF-8
-		// itself: an invalid byte would reach the wire as U+FFFD.
-		fullDocs = strings.ToValidUTF8(fullDocs, "")
-		if cfg.CorpusASCII {
-			fullDocs = NormalizeCorpusASCII(fullDocs)
-		}
-		fmt.Printf("Documentation loaded (%d bytes). Starting auto benchmark...\n\n", len(fullDocs))
-	} else {
-		if !cfg.ReplayNoStamp && cfg.RunID == "" {
-			if err := applyRunSeed(&cfg); err != nil {
-				return err
-			}
-		}
+	}
+	if cfg.FromDataset != "" {
 		fmt.Printf("Replay mode: dataset=%s replay-series=%d run-id=%s. Loading dataset...\n",
 			cfg.FromDataset, cfg.ReplaySeries, cfg.RunID)
 		convs, err := LoadConversationDataset(ctx, cfg.FromDataset, cfg.ReplaySeries)
@@ -3659,16 +3270,10 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 	// we can show the summary up front. Sessions are streamed by each
 	// model's runSingleModelBenchmark via its own stream over the file.
 	if cfg.RouterReplayFile != "" {
-		if !cfg.ReplayNoStamp && cfg.RunID == "" {
-			if err := applyRunSeed(&cfg); err != nil {
-				return err
-			}
-		}
 		hdr, err := readRouterReplayHeader(cfg.RouterReplayFile)
 		if err != nil {
 			return fmt.Errorf("read router replay header %q: %w", cfg.RouterReplayFile, err)
 		}
-		cfg.routerReplayHeader = hdr
 		if cfg.ReplayRealtime {
 			think, err := resolveReplayTiming(cfg.ReplayTiming, hdr)
 			if err != nil {
@@ -3728,7 +3333,19 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 				"this run ends when you stop it. Pass one of those, or "+
 				"--replay-reuse-sessions=false to stop at the end of the corpus.\n")
 		}
+	}
 
+	if cfg.synthetic() {
+		shape, err := cfg.synthShape()
+		if err != nil {
+			return err
+		}
+		// Written back so that the run's record says what was asked of the model.
+		cfg.MaxOutputTokens = shape.output
+		fmt.Println(shape)
+	}
+
+	if cfg.FromDataset == "" {
 		// --dump-dir wins where both apply: it is the wider capture, and it
 		// already contains every exchange the garbage-only one would have
 		// taken (each .meta.json carries the verdict, so they stay findable).
@@ -3766,6 +3383,7 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 		}
 		if cfg.Verify {
 			cfg.graphs = newGraphOwners()
+			cfg.graphs.synthetic, cfg.graphs.seed = cfg.synthetic(), cfg.Seed
 			fmt.Println("Coherency verification enabled: every response is compared with its query's known answer")
 		}
 	}
@@ -3778,7 +3396,7 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 	// calibration took. Calibration has its own bound instead
 	// (calibrateTotalTimeout).
 	scales := make([]replaySizingResolution, len(models))
-	if cfg.RouterReplayFile != "" {
+	if cfg.FromDataset == "" {
 		var err error
 		scales, err = calibrateModels(ctx, cfg, models)
 		if err != nil {
@@ -3787,7 +3405,7 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 	}
 
 	// --timeout counts from here: the moment the first model starts its
-	// load. Everything before (docs, dataset, header, calibration) is setup.
+	// load. Everything before (dataset, header, calibration) is setup.
 	// Each model's elapsed time, run-params timestamp, live-view origin and
 	// realtime session clocks all start after this point too.
 	if cfg.Timeout > 0 {
@@ -3850,7 +3468,7 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 		wg.Add(1)
 		go func(idx int, mcfg AutoBenchmarkConfig) {
 			defer wg.Done()
-			res := runSingleModelBenchmark(benchCtx, mcfg, fullDocs, snapCh, idx, writers[idx])
+			res := runSingleModelBenchmark(benchCtx, mcfg, snapCh, idx, writers[idx])
 			results[idx] = modelBenchmarkResult{model: mcfg.Model, result: res}
 		}(i, modelCfg)
 	}
@@ -3948,7 +3566,7 @@ func maxInt(a, b int) int {
 //
 // A run that checks no answers keeps it ON: its job is load with a
 // deterministic output volume, and what the padded tokens say is irrelevant
-// to throughput. A verified run, the default for a router replay, leaves it
+// to throughput. A verified run, the default, leaves it
 // OFF, because forcing generation past the stop token pads every response with degenerate text — the babble, the
 // guid-shaped invention, the repeated stop attempts — which is exactly the
 // noise a coherency check exists to notice, not to manufacture. The query,

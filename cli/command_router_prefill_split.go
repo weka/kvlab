@@ -39,11 +39,6 @@ type prefillSplitOutput struct {
 // so a shared trie across models would be unfaithful) and derives the
 // headline, per-model, and sensitivity numbers from that single pass.
 func (c *RouterAnalyzeReplayCommand) computePrefillSplit(models []string, byModel map[string][]benchmark.RouterReplayRequest) (*prefillSplitOutput, error) {
-	docs, err := benchmark.GetEmbeddedDocs(0)
-	if err != nil {
-		return nil, fmt.Errorf("load embedded docs for --prefill-split content synthesis: %w", err)
-	}
-
 	cacheCfg := kvcache.Config{}
 	if c.PrefillCacheMaxTokens > 0 {
 		cacheCfg.MaxTokens = c.PrefillCacheMaxTokens
@@ -62,7 +57,7 @@ func (c *RouterAnalyzeReplayCommand) computePrefillSplit(models []string, byMode
 
 	var allStats []benchmark.PrefillBlockStat
 	for _, m := range models {
-		stats := benchmark.SimulatePrefillBlocks(byModel[m], docs, cacheCfg, unitCache)
+		stats := benchmark.SimulatePrefillBlocks(byModel[m], cacheCfg, unitCache)
 		allStats = append(allStats, stats...)
 		out.PerModel[m] = benchmark.AggregatePrefillSplit(stats, c.PrefillMinMissingBlocks)
 	}

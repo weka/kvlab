@@ -32,7 +32,7 @@ package benchmark
 //
 // This package scores the SECOND: prefillBlockUnits rebuilds that same
 // per-segment kvcache.ChunkContent sequence, over content synthesized
-// deterministically from each block's stored hash (synthText — the replay
+// deterministically from each block's stored hash (blockFiller — the replay
 // file carries no raw bytes). That is what makes this estimate comparable
 // with what a live --prefill-split router would decide, rather than a
 // differently-grained number that happens to share a name.
@@ -62,6 +62,8 @@ package benchmark
 
 import (
 	"container/list"
+	"crypto/sha256"
+	"math/rand/v2"
 	"strconv"
 
 	"github.com/weka/kvlab/kvcache"
@@ -171,8 +173,7 @@ func (c *PrefillUnitCache) put(key string, units []kvcache.Unit) {
 //
 // The replay-v3 file never carries raw prompt bytes (redacted at capture
 // time), so each stored block is re-materialized deterministically from its
-// own hash via synthText — the identical byte-faithful reconstruction the
-// live replayer (buildAnthropicMessagesBody) already uses. Two requests
+// own hash via blockFiller, at its captured size. Two requests
 // referencing the same original block therefore synthesize byte-identical
 // content and chunk to identical router-block hashes here; this is what lets
 // an unbounded kvcache.Trie recognize the shared prefix at all, without ever
@@ -189,11 +190,11 @@ func (c *PrefillUnitCache) put(key string, units []kvcache.Unit) {
 // Each request is scored through kvcache.Cover, same as the router's own
 // PlanPrefill — see the package doc for why that, and not a hand-rolled
 // subtraction, is what must run here.
-func SimulatePrefillBlocks(reqs []RouterReplayRequest, docs string, cfg kvcache.Config, cache *PrefillUnitCache) []PrefillBlockStat {
+func SimulatePrefillBlocks(reqs []RouterReplayRequest, cfg kvcache.Config, cache *PrefillUnitCache) []PrefillBlockStat {
 	trie := kvcache.New(cfg)
 	out := make([]PrefillBlockStat, len(reqs))
 	for i, req := range reqs {
-		units := prefillBlockUnits(req, docs, cache)
+		units := prefillBlockUnits(req, cache)
 		if len(units) == 0 {
 			out[i] = PrefillBlockStat{InputTokens: req.InputTokens}
 			continue
@@ -229,7 +230,7 @@ func SimulatePrefillBlocks(reqs []RouterReplayRequest, docs string, cfg kvcache.
 // staying one hash per message, mirroring how the router's dialect layer
 // builds rr.Units (router/internal/dialect/openai.ExtractUnits): one
 // kvcache.ChunkContent call per segment, concatenated in cache order.
-func prefillBlockUnits(req RouterReplayRequest, docs string, cache *PrefillUnitCache) []kvcache.Unit {
+func prefillBlockUnits(req RouterReplayRequest, cache *PrefillUnitCache) []kvcache.Unit {
 	var units []kvcache.Unit
 	add := func(tag, hash string, n int) {
 		key := tag + ":" + hash + ":" + strconv.Itoa(n)
@@ -244,8 +245,7 @@ func prefillBlockUnits(req RouterReplayRequest, docs string, cache *PrefillUnitC
 			// (BuildReplayRequestPrefix) already uses for it.
 			u = []kvcache.Unit{{Hash: kvcache.HashLabel(hash), Tokens: 1}}
 		} else {
-			content := []byte(synthText(hash, n, docs))
-			u = kvcache.ChunkContent(tag, content, kvcache.DefaultChunkBytes)
+			u = kvcache.ChunkContent(tag, blockFiller(hash, n), kvcache.DefaultChunkBytes)
 		}
 		cache.put(key, u)
 		units = append(units, u...)
@@ -260,6 +260,15 @@ func prefillBlockUnits(req RouterReplayRequest, docs string, cache *PrefillUnitC
 		add("message", m.Hash, m.Bytes)
 	}
 	return units
+}
+
+// blockFiller is n bytes fixed by hash. They stand in for a block's redacted
+// text, and nobody reads them: all that counts is that equal hashes give equal
+// bytes and different ones do not.
+func blockFiller(hash string, n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.NewChaCha8(sha256.Sum256([]byte(hash))).Read(b) // never fails
+	return b
 }
 
 // PrefillSplitReport summarizes PrefillBlockStat outcomes at one

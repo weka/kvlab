@@ -104,14 +104,8 @@ type calibrationStep struct {
 // calibrateMinPromptTokens, or the largest one within the scan when none is.
 // ok is false when the replay holds no request the run would send.
 func pickCalibrationProbe(cfg AutoBenchmarkConfig) (calibrationProbe, bool, error) {
-	stream, err := openRouterReplayStream(cfg.RouterReplayFile, routerReplayStreamOpts{
-		ChanCap:               2,
-		SessionLimit:          cfg.ReplaySeries,
-		AllowedIndices:        cfg.RouterReplaySeriesIndices,
-		MaxRequestsPerSession: cfg.ReplayMaxRequestsPerSession,
-		Strategy:              cfg.ReplayStrategy,
-		From:                  cfg.ReplayFrom,
-	})
+	cfg.ReplayReuseSessions = false // one lap holds every request there is
+	stream, err := openSessions(cfg, 2)
 	if err != nil {
 		return calibrationProbe{}, false, err
 	}
@@ -385,7 +379,7 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig) (replaySizingR
 	defer cancel()
 	var factors map[string]float64
 	var err error
-	if poster != nil && cfg.ReplayCharsPerToken <= 0 {
+	if poster != nil && cfg.ReplayCharsPerToken <= 0 && cfg.RouterReplayFile != "" {
 		if factors, err = replayModelFactors(cfg.RouterReplayFile); err != nil {
 			return replaySizingResolution{}, fmt.Errorf("measure captured bytes per token: %w", err)
 		}

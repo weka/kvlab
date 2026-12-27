@@ -9,7 +9,7 @@ imagePullSecrets: []
 # The only supported run mode: replay the router-replay JSONL baked into the
 # image (at /kvlab/replay.jsonl, see this repo's Dockerfile) against a
 # target model endpoint via `kvlab benchmark auto --router-replay-file`.
-# There is no docs-dir/model-list mode here — for those, or for
+# There is no synthetic/dataset mode here — for those, or for
 # multiple endpoints in one run, use the kvlab binary directly.
 
 # Target model endpoint — the only value most installs need to set, e.g.:

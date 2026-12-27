@@ -86,9 +86,6 @@ type RequestMetrics struct {
 	IsImplicitCached bool    // True if TTFT is 50%+ faster than baseline for this series
 	IsEmpty          bool    // True if the response body was empty (potential server error)
 	LocalCacheRatio  float64 // estimated fraction of this request's prompt that was repeated (in [0,1])
-	CachedPrompt     string  // Full system prompt text (only populated on error/empty for diagnostics)
-	Question         string  // The user question sent with the request (only populated on error/empty)
-	RawResponseTail  string  // raw SSE tail (last bytes); only populated on error/empty for diagnostics
 	// Retries429 / RetryWait record the client-side backoff a request spent
 	// waiting out 429s before it was served (or gave up). TimeToFirstToken
 	// measures the attempt that actually ran, so it stays a server-latency
@@ -110,9 +107,8 @@ type RequestMetrics struct {
 	// (reasoning_content or reasoning), so history can send it back the same.
 	ReasoningKey string
 
-	// UUID validation (router-replay --verify only). All nil/zero
-	// when the feature is off (default) or on the synthetic path, which never
-	// populates these.
+	// UUID validation (--verify only). All nil/zero when it is off, and in a
+	// dataset replay, which has no answers to check.
 	ConvIdx       int      // seriesNum-1
 	ExpectedUUIDs []string // the ids due, in answer order (graphScore)
 	UUIDFound     []bool   // parallel to ExpectedUUIDs: whether each is where it is due

@@ -1,16 +1,10 @@
 package benchmark
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/weka/kvlab/kvcache"
 )
-
-// testDocs is a small, fixed corpus for synthText — big enough that
-// hash-derived offsets exercise real slicing/wraparound without paying for
-// the 1.2MB embedded corpus in every test.
-var testDocs = strings.Repeat("lorem ipsum dolor sit amet consectetur adipiscing elit ", 64)
 
 func TestSimulatePrefillBlocks_BlockCount(t *testing.T) {
 	// One message per request, no system/tools — TotalBlocks should be
@@ -37,7 +31,7 @@ func TestSimulatePrefillBlocks_BlockCount(t *testing.T) {
 				},
 				InputTokens: c.bytes,
 			}
-			stats := SimulatePrefillBlocks([]RouterReplayRequest{req}, testDocs, kvcache.Config{}, nil)
+			stats := SimulatePrefillBlocks([]RouterReplayRequest{req}, kvcache.Config{}, nil)
 			if len(stats) != 1 {
 				t.Fatalf("expected 1 stat, got %d", len(stats))
 			}
@@ -69,7 +63,7 @@ func TestSimulatePrefillBlocks_MissingBlocksAcrossRequests(t *testing.T) {
 		{Ts: "2025-01-01T00:00:02Z", Messages: []RouterReplayMessage{msg("A"), msg("B")}, InputTokens: 200},
 	}
 
-	stats := SimulatePrefillBlocks(reqs, testDocs, kvcache.Config{}, nil)
+	stats := SimulatePrefillBlocks(reqs, kvcache.Config{}, nil)
 	if len(stats) != 3 {
 		t.Fatalf("expected 3 stats, got %d", len(stats))
 	}
@@ -99,8 +93,8 @@ func TestSimulatePrefillBlocks_SameHashSameBytes_Memoizes(t *testing.T) {
 		{Ts: "2025-01-01T00:00:01Z", Messages: []RouterReplayMessage{msg("A")}, InputTokens: 750},
 	}
 
-	withCache := SimulatePrefillBlocks(reqs, testDocs, kvcache.Config{}, NewPrefillUnitCache())
-	withoutCache := SimulatePrefillBlocks(reqs, testDocs, kvcache.Config{}, nil)
+	withCache := SimulatePrefillBlocks(reqs, kvcache.Config{}, NewPrefillUnitCache())
+	withoutCache := SimulatePrefillBlocks(reqs, kvcache.Config{}, nil)
 
 	for i := range reqs {
 		if withCache[i] != withoutCache[i] {

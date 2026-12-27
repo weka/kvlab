@@ -118,6 +118,8 @@ type RouterReplayInstance struct {
 	FanOutSize           int                   `json:"fan_out_size,omitempty"`
 	FanOutPosition       int                   `json:"fan_out_position,omitempty"`
 	Requests             []RouterReplayRequest `json:"requests"`
+	// repeatLast resends the last request for as long as the run lasts.
+	repeatLast bool
 }
 
 type RouterReplayRequest struct {
@@ -130,6 +132,9 @@ type RouterReplayRequest struct {
 	// graph is the live side of the session the request belongs to. On the
 	// request for the same reason passStamp is.
 	graph *graphSession
+	// cacheTail marks the last message as a cache breakpoint. A capture carries
+	// its own markers; a generated session has one that moves with each turn.
+	cacheTail bool
 	// hoistedSystem is the number of leading Messages that hoistSystemMessages
 	// moved there (--replay-system-first). The Anthropic body builder emits
 	// them as system text blocks rather than as messages; the OpenAI builder
@@ -656,8 +661,8 @@ func (s *routerReplayStream) Truncated() (sessions, requests int64) {
 	return s.truncatedSessions.Load(), s.droppedRequests.Load()
 }
 
-// Total returns the session count from the header summary. May be 0 if the
-// producer didn't populate it.
+// Total returns the session count from the header summary; 0 for generated
+// sessions without a limit.
 func (s *routerReplayStream) Total() int { return s.total }
 
 // Remaining is an approximation: total minus the number we've handed out.
@@ -676,7 +681,8 @@ func (s *routerReplayStream) Remaining() int {
 		default:
 			// Still cycling: the corpus is replayed again rather than
 			// exhausted, so the underfill abort has nothing to fire on.
-			return s.total
+			// Generated sessions have no end and no total.
+			return max(s.total, 1)
 		}
 	}
 	r := s.total - int(s.idx.Load())
@@ -697,6 +703,9 @@ func (s *routerReplayStream) Stop() {
 func (s *routerReplayStream) Close() error {
 	s.Stop()
 	<-s.done
+	if s.f == nil {
+		return nil
+	}
 	return s.f.Close()
 }
 
@@ -1162,7 +1171,8 @@ func runRouterReplayInstance(
 		return time.Time{}
 	}
 
-	for ti, req := range inst.Requests {
+	for ti := 0; ti < len(inst.Requests) || inst.repeatLast && ti > 0; ti++ {
+		req := inst.Requests[min(ti, len(inst.Requests)-1)]
 		if ctx.Err() != nil {
 			return
 		}

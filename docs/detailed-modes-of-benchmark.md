@@ -96,10 +96,10 @@ Mechanics are in [replay.md](replay.md#session-admission).
 ### Verification
 
 Covered in the README ([Verify mode](../README.md#verify-mode-and-performance-mode)). Flags:
-`--verify` (true for a router replay), `--verify-continue-on-contamination`, `--verify-force-eos`,
+`--verify` (true), `--verify-continue-on-contamination`, `--verify-force-eos`,
 `--dump-dir`, `--dump-limit` (200), `--dump-garbage` (true),
 `--dump-garbage-dir`, `--dump-miss-dir`, `--dump-miss-substituted-only`.
-`--verify=false` turns it off and `ignore_eos` on. It is router-replay only. Helm: `verify.enabled` (true), `verify.forceEos`,
+`--verify=false` turns it off and `ignore_eos` on. Not available with `--from-dataset`. Helm: `verify.enabled` (true), `verify.forceEos`,
 `verify.continueOnContamination`.
 Dead-series capture and repro: `--repro-capture` (garbage), `--repro-repeat` (3), `--repro-max` (50),
 `--repro-token-ids` (true); see [repro.md](repro.md).
@@ -119,7 +119,7 @@ Dead-series capture and repro: `--repro-capture` (garbage), `--repro-repeat` (3)
 | `--replay-stop-at-low-concurrency` | false | Stop once the queue is drained and active workers fall below `--concurrency`. Helm: `replay.replayStopAtLowConcurrency`. |
 | `--random-gate-order` | true | Wake waiting sessions on the concurrency gate in random order; `=false` is strict FIFO. |
 | `--endpoint-overload-threshold` | 1.2 | Multi-endpoint specs (`a\|b\|c`): a series sticks to its endpoint until its in-flight exceeds this multiple of its fair share, then fails over. |
-| `--dry-run` (+ `--dry-run-cold-tps` 1000000, `-warm-tps` 10000000, `-output-tps` 100000) | false | Drive the replay pipeline with synthetic timing and no HTTP requests, to watch cache evolution offline. Requires `--router-replay-file`. Helm: `replay.dryRun`, `replay.dryRun{Cold,Warm,Output}TPS`. |
+| `--dry-run` (+ `--dry-run-cold-tps` 1000000, `-warm-tps` 10000000, `-output-tps` 100000) | false | Drive the replay pipeline with synthetic timing and no HTTP requests, to watch cache evolution offline. Not for `--from-dataset`. Helm: `replay.dryRun`, `replay.dryRun{Cold,Warm,Output}TPS`. |
 
 ## 2. Fixed-pool replay
 
@@ -172,10 +172,15 @@ they are ignored (`replay.series`, `concurrency`, `hotConcurrency`), except
 modes answer "how does the endpoint scale on a controlled prompt shape" and need
 no captured traffic.
 
-**Embedded-documentation load test** (default when no replay file or dataset is
-given). Prompts are built from an embedded document (or `--docs-dir`), each
-series with a unique GUID so prefixes do not collide. The run auto-scales:
-series grow while the cache hit rate holds.
+**Synthetic sessions** (default when no replay file or dataset is given). Each
+series holds a multi-turn conversation whose shape the options below set. The
+requests are made the way a router replay makes them: the same
+[content](replay.md#content), the same calibration of prompt sizes against the
+server, and the same [verification](../README.md#verify-mode-and-performance-mode),
+on by default. A turn resends the conversation so far, replies included, and adds
+new input. There are no think times: a session sends its next turn as soon as
+the last one is answered. The run auto-scales: series grow while the cache hit
+rate holds.
 
 ```
 kvlab benchmark auto --models http://YOUR-LLM-HOST:8000 --timeout 30m \
@@ -184,18 +189,18 @@ kvlab benchmark auto --models http://YOUR-LLM-HOST:8000 --timeout 30m \
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--docs-dir` | embedded doc | Documentation directory to embed. |
-| `--tokens` | 100000 | Upper bound on per-request prompt tokens (truncates the embedded doc, max 305465; with `--docs-dir` caps `--step` growth). |
-| `--step` | off | Token step for incremental prefix growth per request (`3k`, `3000`), simulating agentic context growth. |
-| `--step-starting-tokens` | `--step` | Initial prefix size per series when `--step` is on. |
-| `--shared-prefix-per-series N` | 0 | Every N series share the same prefix (unique session id appended), testing cross-series reuse. Carries a per-run nonce so it cannot read another run's cache. |
+| `--tokens` | 100000 | Largest prompt of a session, in tokens as the server counts them. |
+| `--step` | 3k | Tokens each turn adds, the previous reply included. 0 = no growth: every session is one prompt of `--tokens`, sent again and again. |
+| `--step-starting-tokens` | `--step` | Size of a session's first prompt; three quarters of it or more is the system prompt. |
+| `--max-output-tokens` | 500 | Size of every reply. `--step` has to be at least 200 larger. |
+| `--exhaust-sessions` | false | When a session's prompt reaches `--tokens`, start a new session in its place. Without it the session keeps resending its last prompt, which is then all cached. |
+| `--shared-prefix-per-series N` | 0 | How many sessions share one system prompt, testing reuse between sessions. |
 | `--cache-target` | 0.90 | Cache hit rate at which series scaling begins. |
 | `--cache-window-size` | 20 | Recent requests used to measure the hit rate. |
 | `--ttft-hit-threshold` | 0.5 | Fraction of the cold-start TTFT below which a request counts as a hit. |
 | `--ttft-degradation-factor` | 4 | TTFT multiple over the early cold baseline at which the heuristic is disqualified. |
 | `--global-cache-hit-rate-target` | 0 (off) | Do not spawn new series until the all-time hit rate reaches this. |
-| `--exhaust-sessions` | false | When a series' `--step` prefix reaches the token cap, recycle the slot with a fresh session. Requires `--step`. |
-| `--profile agentic` | unset | Preset: step 3k, shared-prefix 4, hit-rate target 0.95, tokens 200000, max-output 32000, exhaust-sessions on (each only if not set explicitly). The only profile. |
+| `--profile agentic` | unset | Preset: shared-prefix 4, hit-rate target 0.95, tokens 200000 (each only if not set explicitly), exhaust-sessions on. The only profile. |
 | `--max-series`, `--start-series`, `--series`, `--concurrency`, `--max-concurrency`, `--admit-every`, `--admit-count` | see section 2 | Same scaling controls. |
 | `--verbose-cache`, `--print-responses` | false | Diagnostics; both force non-TTY display. |
 

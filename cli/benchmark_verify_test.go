@@ -9,10 +9,10 @@ import (
 	"github.com/weka/kvlab/benchmark"
 )
 
-// A router replay is verified, and so runs without ignore_eos, unless told
+// Replays and synthetic runs are verified, and so run without ignore_eos, unless told
 // otherwise. A bare --verify stays valid, and a mode with no answers to check
 // must run without having to opt out.
-func TestVerifyIsTheReplayDefault(t *testing.T) {
+func TestVerifyIsTheDefault(t *testing.T) {
 	replay := "--router-replay-file=r.jsonl"
 	for _, tc := range []struct {
 		name string
@@ -29,7 +29,9 @@ func TestVerifyIsTheReplayDefault(t *testing.T) {
 		{"env opts out", "false", []string{replay}, false},
 		{"flag beats env", "false", []string{replay, "--verify"}, true},
 		{"dry run has no answers", "", []string{replay, "--dry-run"}, false},
-		{"synthetic", "", nil, false},
+		{"synthetic", "", nil, true},
+		{"synthetic opted out", "", []string{"--verify=false"}, false},
+		{"synthetic dry run", "", []string{"--dry-run"}, false},
 		{"dataset", "", []string{"--from-dataset=d"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,9 +73,7 @@ func TestVerifyRejectsUnsupportedModes(t *testing.T) {
 		opts BenchmarkAutoOptions
 		want string
 	}{
-		{"no replay file at all", BenchmarkAutoOptions{Verify: true}, "requires --router-replay-file"},
-		{"dataset replay", BenchmarkAutoOptions{Verify: true, RouterReplayFile: "r.jsonl", FromDataset: "d"}, "--from-dataset"},
-		{"synthetic prompts", BenchmarkAutoOptions{Verify: true, RouterReplayFile: "r.jsonl", DocsDir: "/docs"}, "--docs-dir"},
+		{"dataset replay", BenchmarkAutoOptions{Verify: true, FromDataset: "d"}, "--from-dataset"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := c.opts.validateVerify()
@@ -90,12 +90,12 @@ func TestVerifyRejectsUnsupportedModes(t *testing.T) {
 	t.Run("router replay is accepted", func(t *testing.T) {
 		o := BenchmarkAutoOptions{Verify: true, RouterReplayFile: "r.jsonl"}
 		if err := o.validateVerify(); err != nil {
-			t.Fatalf("--verify rejected on the one mode that supports it: %v", err)
+			t.Fatalf("--verify rejected on a mode that supports it: %v", err)
 		}
 	})
 
 	t.Run("silent when off", func(t *testing.T) {
-		o := BenchmarkAutoOptions{DocsDir: "/docs"}
+		o := BenchmarkAutoOptions{FromDataset: "d"}
 		if err := o.validateVerify(); err != nil {
 			t.Fatalf("validation fired with --verify off: %v", err)
 		}

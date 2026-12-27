@@ -134,9 +134,9 @@ curl -L -H "Authorization: Bearer $TOKEN" "https://quay.io/v2/$REPO/blobs/$LAYER
 
 ## Verify mode and performance mode
 
-**A router replay is verified by default**: it checks cache coherency during the
+**A run is verified by default**: it checks cache coherency during the
 run. `--verify` says the same explicitly; `--verify=false` turns it off. Every
-replayed request asks for paths through a tree its prompt defines, which has one
+request asks for paths through a tree its prompt defines, which has one
 correct answer (see [replay.md](docs/replay.md#content)). Verification compares each
 response with it and scans the response for ids that belong to other sessions. It
 reports correct, wrong and missing ids, invalid answer lines, and
@@ -146,7 +146,7 @@ numbers.
 - The run **stops on the first contamination event**, freezing the fleet in the
   state that produced it; `--verify-continue-on-contamination` keeps it going.
   Either way the event prints in full with the `--replay-series-indices` pair that
-  reproduces it.
+  reproduces it (the `--seed` in a synthetic run).
 - A verified run has `ignore_eos` **off**, because forcing generation past the stop
   token pads responses with degenerate text a coherency check should not score.
   Output volume conformity is then about 99%. `--verify-force-eos` turns `ignore_eos`
@@ -156,8 +156,8 @@ numbers.
 
 **Performance mode**, `--verify=false`, checks nothing and turns `ignore_eos` on, so
 every reply runs to its full output budget and output volume is deterministic.
-Prompts are the same in both modes. The synthetic and dataset modes have no known
-answers, so nothing is checked there and `ignore_eos` is always on.
+Prompts are the same in both modes. A dataset replay (`--from-dataset`) has no known
+answers, so nothing is checked there.
 
 Helm: `verify.enabled` (true), `verify.continueOnContamination`, `verify.forceEos`.
 

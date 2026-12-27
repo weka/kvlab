@@ -1429,8 +1429,12 @@ func (p *replayPoster) reportContamination(leaked []string, due, defined int, se
 	for i, v := range idxs {
 		parts[i] = strconv.Itoa(v)
 	}
-	fmt.Fprintf(&b, "  reproduce     : --verify --replay-series-indices=%s --series=%d\n",
-		strings.Join(parts, ","), len(idxs))
+	if p.graphs.synthetic {
+		fmt.Fprintf(&b, "  reproduce     : the same command with --seed=%d\n", p.graphs.seed)
+	} else {
+		fmt.Fprintf(&b, "  reproduce     : --verify --replay-series-indices=%s --series=%d\n",
+			strings.Join(parts, ","), len(idxs))
+	}
 	if p.continueOnContamination {
 		fmt.Fprintf(&b, "  action        : continuing (--verify-continue-on-contamination)\n")
 	} else {

@@ -11,18 +11,14 @@ package benchmark
 //
 // The text itself is built in replay_graph.go; this file has the pieces both wire
 // formats need: which messages go where, how large each block is, and the tool
-// definitions. synthText, corpus text keyed by a block's hash, serves the other
-// commands that regenerate a capture.
+// definitions.
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
-	"unicode/utf8"
 )
 
 // isSystemRole reports whether a captured message role is an instruction
@@ -402,73 +398,6 @@ func evenShares(budget, n int) []int {
 	return shares
 }
 
-// synthText returns a deterministic string of approximately n bytes drawn
-// from docs at an offset chosen by sha256(seed). Same seed → same bytes,
-// so two replays of the same original block produce identical content and
-// the server's prefix cache treats them identically.
-//
-// We slice the docs corpus starting at a hash-derived offset; for n
-// larger than len(docs)-offset we wrap.
-//
-// Every cut falls on a rune boundary, and the output is always exactly n
-// bytes of valid UTF-8 (docs being valid UTF-8, which loading ensures):
-// the start offset moves forward to the next rune start, a chunk ends
-// before a rune that would overrun it, and a final rune that does not fit
-// in the remaining bytes is replaced by ASCII spaces. Cutting through a
-// multi-byte rune would put bytes on the wire that encoding/json turns into
-// U+FFFD, which a model may then echo back and the verify pass would score
-// as decode corruption.
-func synthText(seed string, n int, docs string) string {
-	if n <= 0 {
-		return ""
-	}
-	if len(docs) == 0 {
-		// Fallback: repeat the hash so we always have *something* of the
-		// right size.
-		base := seed
-		if base == "" {
-			base = "x"
-		}
-		return cutRunes(strings.Repeat(base, (n/len(base))+1), n)
-	}
-	off := hashOffset(seed, len(docs))
-	for off < len(docs) && !utf8.RuneStart(docs[off]) {
-		off++
-	}
-	var b strings.Builder
-	b.Grow(n)
-	for b.Len() < n {
-		if off >= len(docs) {
-			off = 0
-		}
-		end := min(off+n-b.Len(), len(docs))
-		for end > off && end < len(docs) && !utf8.RuneStart(docs[end]) {
-			end--
-		}
-		if end == off {
-			// The next rune is longer than the bytes left.
-			b.WriteString(strings.Repeat(" ", n-b.Len()))
-			break
-		}
-		b.WriteString(docs[off:end])
-		off = end
-	}
-	return b.String()
-}
-
-// cutRunes is s[:n] on a rune boundary, padded back to n bytes with ASCII
-// spaces when the boundary falls short.
-func cutRunes(s string, n int) string {
-	if n >= len(s) {
-		return s
-	}
-	end := n
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end] + strings.Repeat(" ", n-end)
-}
-
 // replaySizing is how replay sizes synthesized content. By default every
 // part is sized to its captured bytes (see buildMessageContent). Scale, when
 // set (> 0 and != 1), multiplies the bytes of everything the server
@@ -521,15 +450,6 @@ func sizeBudget(bytes int, tokens int, charsPerToken float64) int {
 		return int(math.Round(float64(tokens) * charsPerToken))
 	}
 	return bytes
-}
-
-func hashOffset(seed string, mod int) int {
-	if mod <= 0 {
-		return 0
-	}
-	h := sha256.Sum256([]byte(seed))
-	v := binary.BigEndian.Uint64(h[:8])
-	return int(v % uint64(mod))
 }
 
 func shortHashHex(seed string) string {

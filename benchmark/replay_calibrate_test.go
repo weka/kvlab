@@ -134,8 +134,6 @@ func writeCalibrationReplay(t *testing.T, sessions ...RouterReplaySession) strin
 	return path
 }
 
-var calibrationDocs = strings.Repeat("The quick brown fox jumps over the lazy dog near the riverbank. ", 3000)
-
 func calibrationCfg(t *testing.T, ts *httptest.Server, typ string) AutoBenchmarkConfig {
 	return AutoBenchmarkConfig{
 		Model:            fmt.Sprintf("dynamic/%s,type=%s,model=test-model", ts.URL, typ),
@@ -281,11 +279,10 @@ func TestScaleMultipliesTokenizedBytes(t *testing.T) {
 	}
 }
 
-// calibrationRunCfg is a whole router-replay run against ts: one slot, the
-// calibration corpus, request data saved to dir.
+// calibrationRunCfg is a whole router-replay run against ts: one slot, request
+// data saved to dir.
 func calibrationRunCfg(t *testing.T, ts *httptest.Server, dir string, timeout time.Duration) AutoBenchmarkConfig {
 	cfg := calibrationCfg(t, ts, "openai")
-	cfg.DocsContent = calibrationDocs
 	cfg.SaveRequestDataDir = dir
 	cfg.Timeout = timeout
 	cfg.RequestTimeout = 10 * time.Second

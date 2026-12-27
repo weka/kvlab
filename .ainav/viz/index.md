@@ -72,7 +72,7 @@ One renderer, three surfaces: `benchmark/timeline_assets/timeline.js` (+ `.css`,
   assigns at begin and keeps the row on completion). Instance = series_guid
   (`session:instance`), shown in the tooltip. `/api/data?arm=` accepts index or name.
 - Waits: `ready_ms`/`sent_ms` (unix ms) are stamped per request (router replay: due time
-  or predecessor end -> gate opened, `eligibleAt`; synthetic/hermes: loop top -> gate
+  or predecessor end -> gate opened, `eligibleAt`; hermes: loop top -> gate
   opened). Client wait leads the bar (`cw`, included in `e`), then engine queue other,
   engine queue KV, unattributed (client e2e minus engine phases, never negative).
   Live in-flight requests show client wait growing until `liveArm.sent`.

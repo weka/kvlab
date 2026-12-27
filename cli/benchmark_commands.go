@@ -15,8 +15,6 @@ import (
 	"github.com/weka/kvlab/llm"
 )
 
-const defaultBenchmarkQuestion = "summarize in three words first 3%, last 3%, and middle 20%, clearly separate this three parts in response"
-
 func parseTokenSize(s string) (int, error) {
 	s = strings.TrimSpace(strings.ToLower(s))
 	if s == "" || s == "0" {
@@ -97,6 +95,9 @@ type BenchmarkAutoCommand struct {
 }
 
 func (c *BenchmarkAutoCommand) Execute(args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("unexpected argument %q: benchmark auto takes options only", args[0])
+	}
 	if err := runPreExecute(context.Background()); err != nil {
 		return err
 	}
@@ -153,18 +154,9 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		return fmt.Errorf("--hot-series-concurrency (%d) must be <= --series/--start-series (%d)", c.HotSeriesConcurrency, startSeries)
 	}
 
-	// Determine question
-	question := c.Args.Question
-	if question == "" {
-		question = defaultBenchmarkQuestion
-	}
-
 	// Apply profile defaults (only for fields still at their zero/default value)
 	const defaultAutoTokens = 100000
 	if c.Profile == "agentic" {
-		if c.Step == "" {
-			c.Step = "3k"
-		}
 		if c.SharedPrefixPerSeries == 0 {
 			c.SharedPrefixPerSeries = 4
 		}
@@ -174,18 +166,9 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		if c.Tokens == defaultAutoTokens {
 			c.Tokens = 200000
 		}
-		if c.MaxOutputTokens == 0 {
-			c.MaxOutputTokens = 32000
-		}
-		if !c.ExhaustSessions {
-			c.ExhaustSessions = true
-		}
+		c.ExhaustSessions = true
 	} else if c.Profile != "" {
 		return fmt.Errorf("unknown profile %q (supported: agentic)", c.Profile)
-	}
-
-	if c.ExhaustSessions && (c.Step == "" || c.Step == "0") {
-		return fmt.Errorf("--exhaust-sessions requires --step (directly or via --profile=agentic)")
 	}
 
 	// Replay defaults: conversations carry real tool-using assistant turns, so
@@ -228,24 +211,8 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		fmt.Printf("Timeout: %v\n", timeout)
 	}
 
-	// Resolve documentation source
-	var autoDocsContent string
-	autoDocsDir := c.DocsDir
-	if autoDocsDir == "" {
-		content, err := benchmark.GetEmbeddedDocs(c.Tokens)
-		if err != nil {
-			return fmt.Errorf("failed to get embedded docs: %w", err)
-		}
-		autoDocsContent = content
-		autoDocsDir = "(embedded)"
-	}
-
 	cfg := benchmark.AutoBenchmarkConfig{
-		DocsDir:                       autoDocsDir,
-		DocsContent:                   autoDocsContent,
-		CorpusASCII:                   flagOn(c.CorpusASCII),
 		Models:                        models,
-		Question:                      question,
 		Timeout:                       timeout,
 		MaxSeries:                     maxSeries,
 		StartSeries:                   startSeries,
@@ -344,8 +311,8 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 	if err := c.validateDumpGarbage(); err != nil {
 		return err
 	}
-	if c.DryRun && c.RouterReplayFile == "" {
-		return fmt.Errorf("--dry-run requires --router-replay-file")
+	if c.DryRun && c.FromDataset != "" {
+		return fmt.Errorf("--dry-run is not supported with --from-dataset")
 	}
 	if err := c.validateRealtime(os.Stderr); err != nil {
 		return err
@@ -669,15 +636,15 @@ func (c *BenchmarkAutoOptions) validateLateSystem() error {
 }
 
 // resolveVerify turns --verify as given into Verify. Unset, it is on wherever
-// there is an answer to check: a router replay that sends its requests. Other
-// modes and a dry run have none, so there the default is off rather than an
-// error; asking for it explicitly still goes through validateVerify.
+// there is an answer to check: a router replay or synthetic run that sends its
+// requests. A dataset replay and a dry run have none, so there the default is
+// off rather than an error; asking for it explicitly still goes through validateVerify.
 //
 // Any boolean spelling is taken, because BENCHMARK_VERIFY=1 is a normal way to
 // write one.
 func (c *BenchmarkAutoOptions) resolveVerify() error {
 	if c.VerifyFlag == "" {
-		c.Verify = c.RouterReplayFile != "" && c.FromDataset == "" && c.DocsDir == "" && !c.DryRun
+		c.Verify = c.FromDataset == "" && !c.DryRun
 		return nil
 	}
 	on, err := strconv.ParseBool(c.VerifyFlag)
@@ -689,25 +656,12 @@ func (c *BenchmarkAutoOptions) resolveVerify() error {
 }
 
 func (c *BenchmarkAutoOptions) validateVerify() error {
-	// --verify is ROUTER-REPLAY ONLY, and says so at startup rather than
-	// running and reporting nothing.
-	//
-	// Only a router replay's prompts end in a query with a known answer. The
-	// synthetic and dataset modes send prose, which has none to compare a
-	// response with. Silently ignoring the flag there would produce a run whose validation section reads all
-	// zeroes — indistinguishable from a fleet that passed.
-	if c.Verify {
-		switch {
-		case c.RouterReplayFile == "":
-			return fmt.Errorf("--verify requires --router-replay-file: only its prompts " +
-				"ask a question with a known answer")
-		case c.FromDataset != "":
-			return fmt.Errorf("--verify is not supported with --from-dataset: the dataset path " +
-				"replays raw text, which has no known answer to compare a response with")
-		case c.DocsDir != "":
-			return fmt.Errorf("--verify is not supported with --docs-dir (synthetic mode): prompts " +
-				"have no known answer to compare a response with")
-		}
+	// A dataset conversation has no known answer. Ignoring the flag there would
+	// report a validation section of all zeroes, indistinguishable from a
+	// fleet that passed.
+	if c.Verify && c.FromDataset != "" {
+		return fmt.Errorf("--verify is not supported with --from-dataset: the dataset path " +
+			"replays raw text, which has no known answer to compare a response with")
 	}
 	return nil
 }
@@ -721,11 +675,11 @@ func (c *BenchmarkAutoOptions) validateVerify() error {
 // erroring on it would reject every unverified run in the tool.
 func (c *BenchmarkAutoOptions) validateDumpGarbage() error {
 	if c.DumpMissDir != "" && !c.Verify {
-		return fmt.Errorf("--dump-miss-dir does not work with --verify=false: answers are only scored in a verified router replay")
+		return fmt.Errorf("--dump-miss-dir does not work with --verify=false: answers are only scored in a verified run")
 	}
 	if c.DumpGarbageDir != "" && !c.Verify {
 		return fmt.Errorf("--dump-garbage-dir does not work with --verify=false: responses are only scanned for " +
-			"corruption in a verified router replay, so nothing would ever be written there")
+			"corruption in a verified run, so nothing would ever be written there")
 	}
 	return nil
 }
@@ -735,7 +689,7 @@ func (c *BenchmarkAutoOptions) validateDumpGarbage() error {
 // already forces output volume.
 func (c *BenchmarkAutoOptions) validateVerifyForceEOS() error {
 	if c.VerifyForceEOS && !c.Verify {
-		return fmt.Errorf("--verify-force-eos only applies to a verified router replay; any " +
+		return fmt.Errorf("--verify-force-eos only applies to a verified run; any " +
 			"other run already has ignore_eos on")
 	}
 	return nil

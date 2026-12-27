@@ -511,7 +511,6 @@ func TestRunAutoBenchmarkDeadSeriesRepro(t *testing.T) {
 	cfg := AutoBenchmarkConfig{
 		Model:            fmt.Sprintf("dynamic/%s,type=openai,model=m", srv.ts.URL),
 		RouterReplayFile: writeCalibrationReplay(t, calibrationSession()),
-		DocsContent:      calibrationDocs,
 		ReplayTokenScale: 1,
 		Verify:           true,
 		DumpGarbage:      true,

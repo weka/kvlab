@@ -6,7 +6,7 @@ package benchmark
 // shared queue and starts fresh. When the queue drains, the worker exits.
 //
 // Metrics (TTFT, response time, tokens, cache hit) are recorded per-request
-// using the same autoState.stream / rdw pipeline as the synthetic benchmark,
+// using the same autoState.stream / rdw pipeline as the other modes,
 // so live progress, hill-climber, and final summary all keep working.
 
 import (
@@ -256,7 +256,7 @@ func runReplayConversation(
 		reqCancel()
 		gate.Release()
 
-		// Build RequestMetrics compatible with the synthetic path's recorder.
+		// Build RequestMetrics for recordReplayRequest.
 		metrics := RequestMetrics{
 			RequestNum:        requestNum,
 			SeriesNum:         seriesNum,
@@ -324,10 +324,8 @@ func runReplayConversation(
 	return true
 }
 
-// recordReplayRequest mirrors the synthetic path's metric-recording block:
-// cold-start tracking, implicit cache detection, per-request JSONL write,
-// completion stream update, and atomic counter bumps. Keep logic aligned with
-// the inline block in runSingleModelBenchmark (auto.go).
+// recordReplayRequest records one finished request of any mode: cold-start tracking, implicit cache detection, per-request JSONL write,
+// completion stream update, and atomic counter bumps.
 func recordReplayRequest(
 	cfg AutoBenchmarkConfig,
 	st *autoState,
@@ -604,10 +602,8 @@ func recordReplayRequest(
 		}
 		rec.applyVolume(&metrics)
 		rec.applyKV(&metrics)
-		// Raw detail lists only on a miss or a leak — mirrors the
-		// failed-request-only policy on PromptText/ResponseText/RawResponseTail
-		// above (avoid bloating every row with data that matters only when
-		// something's wrong).
+		// Raw detail lists only on a miss or a leak: every row would carry data
+		// that matters only when something's wrong.
 		if uuidFoundCount < uuidExpectedCount || uuidLeakedCount > 0 {
 			rec.ExpectedUUIDsRaw = metrics.ExpectedUUIDs
 			rec.FoundMask = metrics.UUIDFound
