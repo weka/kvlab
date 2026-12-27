@@ -267,6 +267,43 @@ func promptTokensFromUsage(raw []byte) (int, error) {
 	return 0, fmt.Errorf("probe response reports no prompt tokens: %.200s", raw)
 }
 
+func withinCalibration(got, target int) bool {
+	return math.Abs(float64(got-target)) <= calibrateTolerance*float64(target)
+}
+
+// calibrationHeartbeat is how often a calibration step that has not finished
+// says so. A var so tests can shorten it.
+var calibrationHeartbeat = 10 * time.Second
+
+// calibrationStage logs a step of calibration as it starts, again on every
+// heartbeat while it runs, and with its result when the returned func is
+// called: a busy server can hold a probe for minutes, and the load has not
+// begun, so nothing else would show that the run is alive.
+func calibrationStage(name, doing string) (done func(format string, args ...any)) {
+	start := time.Now()
+	fmt.Fprintf(os.Stderr, "[calibrate][%s] %s...\n", name, doing)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	every := calibrationHeartbeat
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				fmt.Fprintf(os.Stderr, "[calibrate][%s]   still %s, %s so far\n", name, doing, time.Since(start).Round(time.Second))
+			}
+		}
+	}()
+	return func(format string, args ...any) {
+		close(stop)
+		<-stopped
+		fmt.Fprintf(os.Stderr, "[calibrate][%s]   %s (%s)\n", name, fmt.Sprintf(format, args...), time.Since(start).Round(100*time.Millisecond))
+	}
+}
+
 // calibrateScale runs the probe loop against measure (a server probe in a
 // run, a fake in tests) and returns the accepted scale and every step taken.
 func calibrateScale(target int, measure func(scale float64) (int, error)) (float64, []calibrationStep, error) {
@@ -281,7 +318,7 @@ func calibrateScale(target int, measure func(scale float64) (int, error)) (float
 			return 0, steps, fmt.Errorf("probe at scale %.4f: %w", scale, err)
 		}
 		steps = append(steps, calibrationStep{Scale: scale, ServerTokens: got})
-		if math.Abs(float64(got-target)) <= calibrateTolerance*float64(target) {
+		if withinCalibration(got, target) {
 			return scale, steps, nil
 		}
 		next := scale * float64(target) / float64(max(got, 1))
@@ -365,14 +402,14 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig) (replaySizingR
 	name := shortModelName(cfg.Model)
 	var poster *replayPoster
 	if !cfg.DryRun {
+		fmt.Fprintf(os.Stderr, "[calibrate][%s] matching prompt sizes to the server's tokenizer with a few requests "+
+			"before the load starts (usually seconds, at most %s; not counted in --timeout)\n", name, calibrateTotalTimeout)
 		p, err := newReplayPoster(cfg.Model, config.GetAPIKeys(), "", "", false, 0, 0, 0, nil, nil)
 		if err != nil {
 			return replaySizingResolution{}, err
 		}
 		p.systemFirst = cfg.ReplaySystemFirst
 		poster = p
-		fmt.Fprintf(os.Stderr, "[calibrate][%s] sizing replay content to the server's tokenizer "+
-			"(bound %s; not counted in --timeout)...\n", name, calibrateTotalTimeout)
 	}
 	start := time.Now()
 	cctx, cancel := context.WithTimeout(ctx, calibrateTotalTimeout)
@@ -380,7 +417,10 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig) (replaySizingR
 	var factors map[string]float64
 	var err error
 	if poster != nil && cfg.ReplayCharsPerToken <= 0 && cfg.RouterReplayFile != "" {
-		if factors, err = replayModelFactors(cfg.RouterReplayFile); err != nil {
+		done := calibrationStage(name, "comparing the captured models' token sizes in the replay file")
+		factors, err = replayModelFactors(cfg.RouterReplayFile)
+		done("%d of them need a size of their own", len(factors))
+		if err != nil {
 			return replaySizingResolution{}, fmt.Errorf("measure captured bytes per token: %w", err)
 		}
 		for _, m := range slices.Sorted(maps.Keys(factors)) {
@@ -395,24 +435,23 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig) (replaySizingR
 		if cfg.ReplayNoStamp {
 			stamp = ""
 		}
+		done := calibrationStage(name, "measuring the size of an answer (2 requests)")
 		if res.IDTokens, err = poster.measureIDTokens(cctx, stamp); err != nil {
 			err = fmt.Errorf("measure the tokens of an id: %w", err)
+			done("failed")
 		} else {
-			fmt.Fprintf(os.Stderr, "[calibrate][%s] an id of an answer takes %.2f tokens\n", name, res.IDTokens)
+			done("an id takes %.2f tokens", res.IDTokens)
 		}
 	}
 	if poster != nil {
 		res.Elapsed = time.Since(start)
-	}
-	if len(res.Steps) > 0 {
-		fmt.Fprintf(os.Stderr, "[calibrate][%s] %s\n", name, res.describe())
 	}
 	if err != nil && ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
 		return res, fmt.Errorf("calibration exceeded its %s bound after %d probe(s): %w",
 			calibrateTotalTimeout, len(res.Steps), err)
 	}
 	if err == nil && poster != nil {
-		fmt.Fprintf(os.Stderr, "[calibrate][%s] done in %s (setup, outside --timeout)\n",
+		fmt.Fprintf(os.Stderr, "[calibrate][%s] done in %s, starting the load\n",
 			name, res.Elapsed.Round(100*time.Millisecond))
 	}
 	return res, err
@@ -431,7 +470,10 @@ func resolveReplayScale(ctx context.Context, cfg AutoBenchmarkConfig, poster *re
 	case cfg.DryRun:
 		return replaySizingResolution{Scale: 1, Source: scaleSourceDryRun}, nil
 	}
+	name := shortModelName(cfg.Model)
+	done := calibrationStage(name, "picking a prompt to measure")
 	probe, ok, err := pickCalibrationProbe(cfg)
+	done("%d tokens expected (session %s, turn %d)", probe.target, probe.session, probe.turn)
 	if err != nil {
 		return replaySizingResolution{}, fmt.Errorf("pick a calibration probe: %w", err)
 	}
@@ -443,23 +485,24 @@ func resolveReplayScale(ctx context.Context, cfg AutoBenchmarkConfig, poster *re
 			"probing the largest (%d tokens), where the template's fixed tokens weigh more\n",
 			calibrateMinPromptTokens, calibrateScanSessions, probe.target)
 	}
-	nonce := probeNonce()
+	nonce, sent := probeNonce(), 0
 	scale, steps, err := calibrateScale(probe.target, func(s float64) (int, error) {
-		return poster.probePromptTokens(ctx, probe.req, nonce, s)
+		sent++
+		done := calibrationStage(name, fmt.Sprintf("sending it at scale %.4f (request %d of at most %d)", s, sent, calibrateMaxProbes))
+		got, err := poster.probePromptTokens(ctx, probe.req, nonce, s)
+		if err != nil {
+			done("failed")
+			return got, err
+		}
+		verdict := "adjusting"
+		if withinCalibration(got, probe.target) {
+			verdict = "accepted"
+		}
+		done("server counted %d of %d tokens (%.1f%%), %s", got, probe.target, 100*float64(got)/float64(probe.target), verdict)
+		return got, nil
 	})
 	res := replaySizingResolution{Scale: scale, Source: scaleSourceCalibrated, Probe: probe, Steps: steps}
 	return res, err
-}
-
-// describe is the calibration's account for the log: the probe and each
-// step.
-func (r replaySizingResolution) describe() string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "probe session %s turn %d, captured prompt %d tokens:", r.Probe.session, r.Probe.turn, r.Probe.target)
-	for _, s := range r.Steps {
-		fmt.Fprintf(&b, " scale %.4f -> %d (%.1f%%);", s.Scale, s.ServerTokens, 100*float64(s.ServerTokens)/float64(max(r.Probe.target, 1)))
-	}
-	return strings.TrimSuffix(b.String(), ";")
 }
 
 // sizingLine is the run's reproduction line: seed and scale together.

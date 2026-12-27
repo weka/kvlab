@@ -211,12 +211,20 @@ however long the probes took. Elapsed time, the run-params `ts`, the live view
 and the realtime session clocks all start there too. Calibration has its own
 bound instead: 20 minutes per model (each probe at most 5); past it the run
 fails with `calibration exceeded its 20m0s bound` rather than starting. The log
-shows the split:
+shows every step, and repeats one that takes longer than 10 seconds:
 
 ```
-[calibrate][model] sizing replay content to the server's tokenizer (bound 20m0s; not counted in --timeout)...
-[calibrate][model] probe session ... scale 1.0000 -> 6116 (59.2%); scale 1.6895 -> 10235 (99.1%)
-[calibrate][model] done in 41.3s (setup, outside --timeout)
+[calibrate][model] matching prompt sizes to the server's tokenizer with a few requests before the load starts (usually seconds, at most 20m0s; not counted in --timeout)
+[calibrate][model] picking a prompt to measure...
+[calibrate][model]   10332 tokens expected (session ..., turn 2) (0.1s)
+[calibrate][model] sending it at scale 1.0000 (request 1 of at most 5)...
+[calibrate][model]   still sending it at scale 1.0000 (request 1 of at most 5), 10s so far
+[calibrate][model]   server counted 6116 of 10332 tokens (59.2%), adjusting (12.3s)
+[calibrate][model] sending it at scale 1.6895 (request 2 of at most 5)...
+[calibrate][model]   server counted 10235 of 10332 tokens (99.1%), accepted (1.1s)
+[calibrate][model] measuring the size of an answer (2 requests)...
+[calibrate][model]   an id takes 24.10 tokens (0.6s)
+[calibrate][model] done in 14.1s, starting the load
 [auto] load starts now; --timeout=30m0s counts from here
 ```
 

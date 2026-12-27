@@ -160,7 +160,7 @@ func TestCalibrationConverges(t *testing.T) {
 		cfg := calibrationCfg(t, f.server(t, typ == "anthropic"), typ)
 		res, err := resolveReplayScale(context.Background(), cfg, calibrationPoster(t, cfg))
 		if err != nil {
-			t.Fatalf("%s: %v (%s)", typ, err, res.describe())
+			t.Fatalf("%s: %v (%+v)", typ, err, res.Steps)
 		}
 		if res.Source != scaleSourceCalibrated || res.Probe.turn != 2 || res.Probe.target <= calibrateMinPromptTokens {
 			t.Fatalf("%s: probe turn %d source %s, want turn 2 (the first over 10k)", typ, res.Probe.turn, res.Source)
@@ -173,9 +173,9 @@ func TestCalibrationConverges(t *testing.T) {
 			t.Fatalf("%s: the default-sized probe should under-tokenize here: %+v", typ, first)
 		}
 		if res.Scale < 1.2 || len(res.Steps) > calibrateMaxProbes || int(f.probes.Load()) != len(res.Steps) {
-			t.Fatalf("%s: scale %.4f after %d steps, %d probes: %s", typ, res.Scale, len(res.Steps), f.probes.Load(), res.describe())
+			t.Fatalf("%s: scale %.4f after %d steps, %d probes: %+v", typ, res.Scale, len(res.Steps), f.probes.Load(), res.Steps)
 		}
-		t.Logf("%s: %s", typ, res.describe())
+		t.Logf("%s: %+v", typ, res.Steps)
 	}
 }
 
@@ -353,5 +353,22 @@ func TestCalibrationTotalTimeoutFailsClearly(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("took %s to fail; the bound is 300ms", d)
+	}
+}
+
+// A step that takes long keeps saying so until it ends.
+func TestCalibrationStageHeartbeat(t *testing.T) {
+	old := calibrationHeartbeat
+	calibrationHeartbeat = 10 * time.Millisecond
+	defer func() { calibrationHeartbeat = old }()
+	out := captureStderr(t, func() {
+		done := calibrationStage("m", "sending it")
+		time.Sleep(100 * time.Millisecond)
+		done("counted %d", 7)
+	})
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 3 || lines[0] != "[calibrate][m] sending it..." || !strings.Contains(lines[1], "still sending it") ||
+		!strings.Contains(lines[len(lines)-1], "counted 7") {
+		t.Errorf("log:\n%s", out)
 	}
 }
