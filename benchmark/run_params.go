@@ -72,8 +72,9 @@ type runParamsRecord struct {
 	ForceOutputVolume     bool    `json:"force_output_volume,omitempty"`
 	FromDataset           string  `json:"from_dataset,omitempty"`
 	ReplaySeries          int     `json:"replay_series,omitempty"`
-	// Seed and the replay content scale reproduce a run's bytes together:
-	// the seed its content, the scale its sizes (replay_calibrate.go).
+	// Seed reproduces a run's prompts on the same model; the replay content
+	// scale, calibrated from it, keeps their sizes on another
+	// (replay_calibrate.go).
 	Seed                   int64   `json:"seed,omitempty"`
 	ReplayTokenScale       float64 `json:"replay_token_scale,omitempty"`
 	ReplayTokenScaleSource string  `json:"replay_token_scale_source,omitempty"`

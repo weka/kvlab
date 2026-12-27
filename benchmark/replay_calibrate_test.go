@@ -372,3 +372,34 @@ func TestCalibrationStageHeartbeat(t *testing.T) {
 		t.Errorf("log:\n%s", out)
 	}
 }
+
+// A run repeated with its seed sends the same probes, whatever their ids weigh
+// on the server, and another seed sends others.
+func TestCalibrationProbesFollowTheSeed(t *testing.T) {
+	f := &fakeTokenizer{charsPerToken: 4.6, fixed: 60}
+	cfg := calibrationCfg(t, f.server(t, false), "openai")
+	cfg.ReplayNoStamp = false
+	probes := func(seed int64) string {
+		cfg.RunID = runIDFromSeed(seed)
+		f.bodies = nil
+		captureStderr(t, func() {
+			if _, err := calibrateModel(context.Background(), cfg); err != nil {
+				t.Error(err)
+			}
+		})
+		if len(f.bodies) < 3 {
+			t.Fatalf("%d probes", len(f.bodies))
+		}
+		return strings.Join(f.bodies, "\n")
+	}
+	first := probes(7)
+	if probes(7) != first {
+		t.Error("one seed, different probes")
+	}
+	if probes(8) == first {
+		t.Error("two seeds, the same probes")
+	}
+	if strings.Contains(first, "RUN_GUID: "+runIDFromSeed(7)) {
+		t.Error("a probe carries the run's own stamp")
+	}
+}

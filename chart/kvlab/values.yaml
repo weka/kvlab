@@ -79,7 +79,7 @@ replay:
   # Content scale for replay sizing (--replay-token-scale). 0 = calibrate
   # against the server at start so the prompts carry the captured token
   # volume; 1 = byte-faithful, uncalibrated; the run prints the value it
-  # used, which with the seed reproduces its exact bytes.
+  # used. The seed alone repeats it on the same model.
   tokenScale: 0
   # Drop every system/developer message that follows a request's first
   # non-system message; leading system messages stay. For chat templates that

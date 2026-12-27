@@ -1837,8 +1837,8 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 	// Repeated from the run's first line, because that is thousands of progress
 	// lines ago by the time anyone reads a summary, and the seed is what makes
 	// a result reproducible at all — an arm nobody can rerun is an anecdote.
-	// The content scale rides with it: --seed reproduces content, the scale
-	// reproduces sizes, and a calibrated run needs both to repeat its bytes.
+	// A calibrated scale follows from the seed; one that was given has to be
+	// given again.
 	if cfg.Seed != 0 || res.replayScale.Source != "" {
 		fmt.Println(strings.Repeat("-", 62))
 		if cfg.Seed != 0 {
@@ -1848,7 +1848,7 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 			fmt.Printf(" Replay sizing      : %s\n", sizingLine(cfg.Seed, res.replayScale))
 		}
 		repro := fmt.Sprintf("--seed=%d", cfg.Seed)
-		if res.replayScale.Scale > 0 && res.replayScale.Source != scaleSourceDryRun {
+		if res.replayScale.Source == scaleSourceGiven {
 			repro += fmt.Sprintf(" --replay-token-scale=%.4f", res.replayScale.Scale)
 		}
 		fmt.Printf(" Reproduce with     : %s\n", repro)

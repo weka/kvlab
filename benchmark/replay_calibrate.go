@@ -2,8 +2,6 @@ package benchmark
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +30,7 @@ import (
 //  1. Probe: the first request the run would send (role, no-usage and
 //     --limit-context filters applied, --replay-drop-late-system trimmed)
 //     whose captured prompt exceeds calibrateMinPromptTokens. Sent with
-//     max_tokens 1, its own content stamp (a probe nonce, so its KV is
+//     max_tokens 1, its own content stamp (probeStamp, so its KV is
 //     nobody else's prefix), and never recorded in results or stats.
 //  2. Adjust: the server's prompt tokens against the captured prompt give
 //     the next scale, by a multiplicative step and then by secant on the
@@ -50,10 +48,11 @@ import (
 // captured output size; two more probes measure it (measureIDTokens), under a
 // given scale too.
 //
-// The accepted scale is printed beside the seed: --seed reproduces content,
-// the scale reproduces sizes, and identical bytes need both
-// (--seed=S --replay-token-scale=X). An explicit --replay-token-scale or
-// --replay-chars-per-token skips calibration.
+// The probes follow from the seed, so a seed calibrates to the same scale each
+// time on the same model and repeats a run's bytes. The accepted scale is
+// printed beside it for another model, whose tokenizer would calibrate to
+// another scale (--seed=S --replay-token-scale=X). An explicit
+// --replay-token-scale or --replay-chars-per-token skips calibration.
 const (
 	calibrateMinPromptTokens = 10_000
 	calibrateTolerance       = 0.03
@@ -149,12 +148,11 @@ func pickCalibrationProbe(cfg AutoBenchmarkConfig) (calibrationProbe, bool, erro
 	return best, found, nil
 }
 
-// probeNonce is a fresh content stamp for calibration probes.
-func probeNonce() string {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return "calib-" + hex.EncodeToString(b)
-}
+// probeStamp is the content stamp of a run's calibration probes. It follows
+// from the run's own stamp, and so from its seed: ids differ in how many tokens
+// they take, and only the same probes give a repeated run the same sizes. It
+// differs from the run's stamp to keep the probes' KV out of the run's prefixes.
+func probeStamp(runStamp string) string { return "calib-" + shortHashHex("probe "+runStamp) }
 
 // probePromptTokens sends req built at scale as a calibration probe and
 // returns the prompt tokens the server reported. The probe is not a run
@@ -197,7 +195,7 @@ func (p *replayPoster) measureIDTokens(ctx context.Context, stamp string) (float
 		if err != nil {
 			return 0, err
 		}
-		return p.sendProbe(ctx, body, probeNonce())
+		return p.sendProbe(ctx, body, probeStamp(stamp))
 	}
 	short, err := probe(1)
 	if err != nil {
@@ -386,7 +384,7 @@ func calibrateModels(ctx context.Context, cfg AutoBenchmarkConfig, models []stri
 		r := out[i]
 		fmt.Printf("Replay sizing [%s]: %s\n", name, sizingLine(cfg.Seed, r))
 		if r.Source == scaleSourceCalibrated {
-			fmt.Printf("  reproduce these exact bytes with --seed=%d --replay-token-scale=%.4f (--seed alone reproduces content, not sizes)\n",
+			fmt.Printf("  --seed=%d repeats these prompts on the same model; add --replay-token-scale=%.4f to keep the sizes on another\n",
 				cfg.Seed, r.Scale)
 		}
 	}
@@ -485,7 +483,7 @@ func resolveReplayScale(ctx context.Context, cfg AutoBenchmarkConfig, poster *re
 			"probing the largest (%d tokens), where the template's fixed tokens weigh more\n",
 			calibrateMinPromptTokens, calibrateScanSessions, probe.target)
 	}
-	nonce, sent := probeNonce(), 0
+	nonce, sent := probeStamp(cfg.RunID), 0
 	scale, steps, err := calibrateScale(probe.target, func(s float64) (int, error) {
 		sent++
 		done := calibrationStage(name, fmt.Sprintf("sending it at scale %.4f (request %d of at most %d)", s, sent, calibrateMaxProbes))

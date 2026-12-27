@@ -168,7 +168,7 @@ kvlab calibrates a content scale against the running server:
 1. **Probe**: the first request the run would send (role, no-usage and
    `--limit-context` filters applied, `--replay-drop-late-system` trimmed) whose
    captured prompt is over 10,000 tokens. It is built at scale 1, sent with
-   `max_tokens` 1 and its own content stamp (a `calib-` nonce, so its KV is no
+   `max_tokens` 1 and its own content stamp (`calib-`, derived from the seed, so its KV is no
    run request's prefix), and recorded nowhere in the results.
 2. **Adjust**: the server's prompt tokens against the captured ones give the
    next scale (a multiplicative step, then secant on the last two probes).
@@ -195,12 +195,15 @@ The value is printed at start and in the summary beside the seed:
 
 ```
 Replay sizing [model]: seed=8231 replay-token-scale=1.4375 (calibrated)
-  reproduce these exact bytes with --seed=8231 --replay-token-scale=1.4375 (--seed alone reproduces content, not sizes)
+  --seed=8231 repeats these prompts on the same model; add --replay-token-scale=1.4375 to keep the sizes on another
 ```
 
 and recorded in the run params (`seed`, `replay_token_scale`,
-`replay_token_scale_source`), which the HTML report shows. **`--seed` alone no
-longer reproduces a calibrated replay's bytes**: pass both. An explicit
+`replay_token_scale_source`), which the HTML report shows. The probes derive
+from the seed, so on the same model, with the same replay file, options and kvlab
+version, **`--seed` alone calibrates to the same scale and repeats a run's
+prompts**. On another model, whose tokenizer would calibrate differently, add
+`--replay-token-scale` to keep the sizes. An explicit
 `--replay-token-scale` (1 = captured bytes, times the factors above) or `--replay-chars-per-token` skips
 calibration; dry runs do not calibrate.
 
