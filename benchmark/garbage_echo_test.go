@@ -58,8 +58,8 @@ func TestPromptHasReplacement(t *testing.T) {
 }
 
 // End to end through do(): a U+FFFD in the answer is garbage the first time.
-// From then on the prompt carries it, as the model's own output, and a lone one
-// in a later answer is recorded as echoed.
+// Once the prompt carries one, here in the reasoning kept with an answer, a lone
+// one in a later answer is recorded as echoed.
 func TestDoDoesNotFlagEchoedReplacement(t *testing.T) {
 	srv := newReproServer(t, true)
 	rig := newReproRig(t, srv.ts.URL, true, "")
@@ -73,6 +73,10 @@ func TestDoDoesNotFlagEchoedReplacement(t *testing.T) {
 	}
 	if m := run(1); !m.ResponseGarbage || m.EchoedReplacement != 0 {
 		t.Fatalf("clean prompt: garbage=%v echoed=%d, want garbage", m.ResponseGarbage, m.EchoedReplacement)
+	}
+	for k, turn := range req.graph.turns {
+		turn.reasoning, turn.reasoningKey = "\uFFFD", "reasoning"
+		req.graph.record(k, turn)
 	}
 	req.Messages = append(req.Messages, assistantText("a1", 100), userText("u2", 400))
 	m := run(2)

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -91,10 +92,10 @@ func TestDumpCapturesTheWireNotTheParse(t *testing.T) {
 	if meta.Series != 3 || meta.Turn != 7 || meta.Instance != "inst-1" {
 		t.Errorf("meta identifies s%d t%d %q, want s3 t7 inst-1", meta.Series, meta.Turn, meta.Instance)
 	}
-	if len(meta.Expected) != 1 || meta.Expected[0] != marker {
-		t.Errorf("meta.Expected = %v, want the one marker asked for", meta.Expected)
+	if !slices.Contains(meta.Expected, marker) {
+		t.Errorf("meta.Expected = %v, want the marker asked for in it", meta.Expected)
 	}
-	if len(meta.Found) != 1 || !meta.Found[0] {
+	if len(meta.Found) != len(meta.Expected) || slices.Contains(meta.Found, false) {
 		t.Errorf("meta.Found = %v, but the response plainly contains the marker — the verdict "+
 			"beside the bytes disagrees with the bytes", meta.Found)
 	}

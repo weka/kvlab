@@ -140,6 +140,7 @@ type RouterReplayRequest struct {
 	// wire with the capture, not with what replay chose to send.
 	capturedBytes int
 	Model         string `json:"model"`
+	sizeModel     string // the model content is sized for, "" = Model (see sizeByFirstModel)
 	Stream        bool   `json:"stream"`
 	MaxTokens     int    `json:"max_tokens"`
 
@@ -943,6 +944,7 @@ func runRouterReplaySession(
 	// branch simply waits, so nothing is reported late while the replay runs
 	// slower than the capture it is reproducing.
 	carryContentSeeds(&sess)
+	sizeByFirstModel(&sess)
 	graph := newGraphSession()
 	if cfg.Verify {
 		cfg.graphs.add(graph, uuidHolder{
@@ -1106,7 +1108,7 @@ func runRouterReplayInstance(
 		poster.dumper = cfg.dumper
 		poster.limitContext = cfg.LimitContext
 		poster.replayCharsPerToken = cfg.ReplayCharsPerToken
-		poster.replayTokenScale, poster.replayIDTokens = cfg.replayScale.Scale, cfg.replayScale.IDTokens
+		poster.replayTokenScale, poster.replayIDTokens, poster.replayModelFactors = cfg.replayScale.Scale, cfg.replayScale.IDTokens, cfg.replayScale.ModelFactors
 		poster.systemFirst = cfg.ReplaySystemFirst
 		if cfg.Verify {
 			poster.uuidEnabled = true

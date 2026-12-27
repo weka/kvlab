@@ -103,19 +103,20 @@ root.
 ...
 ```
 
-- **Continuation.** The query stays in the history, the output the model actually
-  gave follows it as the assistant message, and new nodes come after that. A
-  request is the previous prompt, plus its output, plus new input. Where the
+- **Continuation.** The query stays in the history, its answer follows as the
+  assistant message, and new nodes come after that. A request is the previous
+  prompt, plus its output, plus new input. A wrong reply is scored as given, then
+  replaced by the correct answer in the history, so one mistake does not lead to
+  more; the next request is computed from the first difference on. A reply its
+  budget cut off is completed. Where the
   capture forks (a side question, an edited last message) the replay forks at the
   same place. A turn that has no output in this run (history the capture opens
   with, a failed request) carries the correct answer at the captured size.
-- **Output volume.** The query names nodes whose paths together come to just under
-  `max_tokens`, so a correct answer is whole and about as long as the capture's
-  output. Answers have to end by themselves: a model that finds its earlier answers
-  cut off in the history starts to stop short. The tokens an id takes are measured
-  on the server at the start of the run (two small probes). Budgets under two ids
-  (about 50 tokens) still cut the answer. Without `--verify`, `ignore_eos` is set as
-  well, which fills the last few percent.
+- **Output volume.** The query names nodes whose paths together come to just over
+  `max_tokens`, so a correct reply is as long as the capture's output and output
+  conformity below 100% comes from replies that stopped early. The tokens an id takes are measured
+  on the server at the start of the run (two small probes). Without `--verify`, `ignore_eos` is
+  set as well, which makes a model that stops early go on.
 - **Verification.** Prompts are the same with and without `--verify`. The flag
   compares each response with the correct answer, up to where the budget cut it, and
   turns `ignore_eos` off; `--verify-force-eos` leaves it on, which scores exactly
@@ -151,8 +152,7 @@ the Anthropic format the model's thinking is not sent back.
 The correctness ratio is a measurement, not a pass mark. How well a model follows
 the paths depends on the model and falls as context grows, so the summary also
 breaks it down by context length. Compare runs of one model on the same sessions;
-corruption shows as a drop against that model's usual figure. A wrong answer stays
-in the history as given.
+corruption shows as a drop against that model's usual figure.
 
 Paths are predictable text once the first tokens of an id are out, so a server with
 speculative decoding decodes them faster than prose. Compare decode rates between
@@ -176,6 +176,14 @@ kvlab calibrates a content scale against the running server:
    prompt, after at most four adjustments. A run that cannot get there does not
    start.
 
+Tokenizers of the captured models differ in bytes per token, and one scale would
+send too many tokens for a model that packs more bytes into each. kvlab measures
+bytes per token by captured model on 200 sessions spread over the file, and a model
+more than 10% away from the rest gets a factor on the scale, printed at start. The
+factors depend on the file alone, so seed and scale still reproduce a run. An
+instance keeps the factor of its first request when the capture switches models. A
+file without an index (replay-v3 and v4) has no factors.
+
 The scale multiplies the bytes of everything the server tokenizes: system text,
 tool descriptions and message text. JSON structure keeps its size, so the summary's input **bytes** conformity sits above
 100% by about the scale while input **token** conformity sits near 100%. The
@@ -193,7 +201,7 @@ Replay sizing [model]: seed=8231 replay-token-scale=1.4375 (calibrated)
 and recorded in the run params (`seed`, `replay_token_scale`,
 `replay_token_scale_source`), which the HTML report shows. **`--seed` alone no
 longer reproduces a calibrated replay's bytes**: pass both. An explicit
-`--replay-token-scale` (1 = byte-faithful) or `--replay-chars-per-token` skips
+`--replay-token-scale` (1 = captured bytes, times the factors above) or `--replay-chars-per-token` skips
 calibration; dry runs do not calibrate.
 
 Calibration is setup, not load: every model calibrates (concurrently, each

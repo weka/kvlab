@@ -32,7 +32,7 @@ func flat(p *graphPrompt) string {
 	return b.String()
 }
 
-// Each request must be the previous prompt, plus the output the model gave,
+// Each request must be the previous prompt, plus the answer recorded for it,
 // plus new input: anything else and the server's state at the end of a turn
 // is never the start of the next.
 func TestGraphRequestContinuesPreviousOutput(t *testing.T) {
@@ -45,7 +45,7 @@ func TestGraphRequestContinuesPreviousOutput(t *testing.T) {
 		if !strings.HasPrefix(got, prev) {
 			t.Fatalf("turn %d does not extend the previous prompt and its output", turn)
 		}
-		// A wrong answer is history all the same.
+		// Whatever was recorded is what the next request continues.
 		out := p.answerText[:150+turn]
 		if turn == 3 {
 			out = "something else entirely"
@@ -53,6 +53,45 @@ func TestGraphRequestContinuesPreviousOutput(t *testing.T) {
 		g.record(p.key, graphTurn{query: p.query, content: out})
 		prev = got + "<assistant>" + out
 		msgs = append(msgs, assistantText(fmt.Sprintf("a%d", turn), 700), userText(fmt.Sprintf("u%d", turn), 90*turn))
+	}
+}
+
+// The history holds the correct answer: the server's own text where the reply is
+// that, the rest added where the budget cut it, and in place of a wrong reply.
+func TestGraphRepliesAreCorrectedInHistory(t *testing.T) {
+	p := newGraphSession().prompt(graphReq(userText("u0", 9000)), "s", graphSz, 400)
+	right := p.answerText
+	short := right[:len(right)-20]
+	for name, c := range map[string]struct {
+		content, reasoning string
+		cut, forced        bool
+		wrong              bool
+		want               string // "" = content
+	}{
+		"right":                     {content: right},
+		"right, spaces around":      {content: "\n" + right + "\n"},
+		"right, after reasoning":    {content: right, reasoning: "hmm"},
+		"right, in reasoning":       {reasoning: right},
+		"forced past the end":       {content: right + "\nmore", cut: true, forced: true},
+		"cut off":                   {content: short, cut: true, want: right},
+		"cut off, after reasoning":  {content: short, reasoning: "hmm", cut: true, want: right},
+		"stopped early":             {content: short, wrong: true},
+		"text added":                {content: right + "\nmore", wrong: true},
+		"wrong and cut off":         {content: "x" + short, cut: true, wrong: true},
+		"another separator":         {content: strings.Replace(right, " > ", " = ", 1), wrong: true},
+		"something else, reasoning": {content: "no", reasoning: "hmm", wrong: true},
+	} {
+		got, wrong := p.answered(&RequestMetrics{ContentOnly: c.content, ReasoningOnly: c.reasoning}, c.cut, c.forced)
+		want := graphTurn{query: p.query, content: c.content, reasoning: c.reasoning, overrun: p.overrun}
+		if c.want != "" {
+			want.content = c.want
+		}
+		if c.wrong {
+			want.content, want.reasoning = right, ""
+		}
+		if got != want || wrong != c.wrong {
+			t.Errorf("%s: wrong=%v, history %+v", name, wrong, got)
+		}
 	}
 }
 
@@ -180,9 +219,9 @@ func TestGraphAnswerSize(t *testing.T) {
 			}
 		}
 	}
-	for _, c := range []struct{ tokens, ids int }{{0, 0}, {26, 0}, {100, 3}, {1000, 39}} {
+	for _, c := range []struct{ tokens, ids int }{{0, 1}, {26, 2}, {100, 5}, {1000, 43}} {
 		if got := graphAnswerIDs(c.tokens, 24.7); got != c.ids {
-			t.Errorf("%d tokens hold %d ids, want %d", c.tokens, got, c.ids)
+			t.Errorf("%d tokens are used up by %d ids, want %d", c.tokens, got, c.ids)
 		}
 	}
 	if q, a := (&graphWalk{}).rootOnly().ask(100); len(a) != 1 || q == "" {
@@ -445,11 +484,12 @@ func TestGraphBodyIsStandardJSON(t *testing.T) {
 	}
 }
 
-// The wire, end to end: the output the server streamed is in the next request
-// as it was sent, and --verify changes scoring, never bytes.
+// The wire, end to end: a correct answer the server streamed is in the next
+// request as it was sent, a wrong one is replaced by the correct one, and
+// --verify changes scoring, never bytes.
 func TestGraphOnTheWire(t *testing.T) {
-	const output = "path: not the answer\u00e9 \n"
-	run := func(apiType string, verify, force bool) (bodies []string, last RequestMetrics) {
+	run := func(apiType string, right, verify, force bool) (bodies []string, answer string, last RequestMetrics) {
+		var output string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
 			bodies = append(bodies, string(b))
@@ -471,19 +511,26 @@ func TestGraphOnTheWire(t *testing.T) {
 		for turn := 1; turn <= 2; turn++ {
 			req := graphReq(msgs...)
 			req.Stream, req.graph = true, g
+			due := g.prompt(req, stampFor(p, req), p.sizing(req), pickMaxTokens(req, p.outputRatio, p.minOutputTokens)).answerText
+			if output = "path: not the answer\u00e9 \n"; right {
+				output = due + " \n"
+			}
+			if turn == 1 {
+				answer = due
+			}
 			if last = p.do(ctx, req, turn, "sess", "inst", 1, &autoState{}); last.Error != nil {
 				t.Fatal(last.Error)
 			}
 			msgs = append(msgs, assistantText("a", 300), userText("u1", 500))
 		}
-		return bodies, last
+		return bodies, answer, last
 	}
-	for _, apiType := range []string{"openai_vllm", "anthropic"} {
-		plain, _ := run(apiType, false, true)
-		if forced, _ := run(apiType, true, true); !slices.Equal(plain, forced) {
+	check := func(apiType string, right bool) {
+		plain, answer, _ := run(apiType, right, false, true)
+		if forced, _, _ := run(apiType, right, true, true); !slices.Equal(plain, forced) {
 			t.Errorf("%s: scoring changed the request", apiType)
 		}
-		verified, m := run(apiType, true, false)
+		verified, _, m := run(apiType, right, true, false)
 		for i := range plain {
 			const eos = `"ignore_eos":true,`
 			if strings.Contains(plain[i], eos) != (apiType != "anthropic") {
@@ -493,8 +540,8 @@ func TestGraphOnTheWire(t *testing.T) {
 				t.Errorf("%s: --verify changed more than ignore_eos", apiType)
 			}
 		}
-		if m.ExactMatch || len(m.ExpectedUUIDs) == 0 || slices.Contains(m.UUIDFound, true) {
-			t.Errorf("%s: a wrong answer scored exact=%v found=%v", apiType, m.ExactMatch, m.UUIDFound)
+		if m.ExactMatch != right || m.ReplyCorrected == right || len(m.ExpectedUUIDs) == 0 || slices.Contains(m.UUIDFound, !right) {
+			t.Errorf("%s: an answer that is right=%v scored exact=%v corrected=%v found=%v", apiType, right, m.ExactMatch, m.ReplyCorrected, m.UUIDFound)
 		}
 		var first, second struct {
 			Messages []json.RawMessage `json:"messages"`
@@ -507,13 +554,22 @@ func TestGraphOnTheWire(t *testing.T) {
 				t.Errorf("%s: message %d changed between turns", apiType, i)
 			}
 		}
-		want := `{"content":"path: not the answeré \n","reasoning":"hm","role":"assistant"}`
-		if apiType == "anthropic" {
-			want = `{"content":[{"text":"path: not the answeré \n","type":"text"}],"role":"assistant"}`
+		message := map[string]any{"role": "assistant", "content": answer}
+		if right {
+			message["content"], message["reasoning"] = answer+" \n", "hm"
 		}
-		if got := string(second.Messages[n]); got != want {
-			t.Errorf("%s: output came back as %s, want %s", apiType, got, want)
+		if apiType == "anthropic" { // which does not take the reasoning back
+			delete(message, "reasoning")
+			message["content"] = []any{map[string]any{"type": "text", "text": message["content"]}}
 		}
+		want, _ := json.Marshal(message)
+		if got := string(second.Messages[n]); got != string(want) {
+			t.Errorf("%s: a reply that is right=%v came back as %s, want %s", apiType, right, got, want)
+		}
+	}
+	for _, apiType := range []string{"openai_vllm", "anthropic"} {
+		check(apiType, true)
+		check(apiType, false)
 	}
 }
 

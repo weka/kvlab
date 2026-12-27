@@ -483,6 +483,7 @@ type replaySizing struct {
 	CharsPerToken float64
 	Scale         float64
 	IDTokens      float64 // output tokens per id of an answer, 0 = not measured
+	ModelFactor   float64 // the captured model's share in Scale, 0 = none (replayModelFactors)
 }
 
 // budget is a part's size before scaling: captured bytes, or captured tokens

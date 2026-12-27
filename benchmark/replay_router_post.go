@@ -103,6 +103,8 @@ type replayPoster struct {
 	replayTokenScale float64
 	// replayIDTokens: see replaySizing.IDTokens.
 	replayIDTokens float64
+	// replayModelFactors: see replayModelFactors.
+	replayModelFactors map[string]float64
 	// systemFirst: --replay-system-first. Every system/developer message is
 	// moved into the leading system block before the body is built, so no
 	// system message follows a user/assistant/tool turn on the wire.
@@ -525,7 +527,7 @@ func (p *replayPoster) do(
 	if session == nil {
 		session = newGraphSession() // a request on its own, with no history to continue
 	}
-	graph := session.prompt(req, stampFor(p, req), p.sizing(), outputTarget)
+	graph := session.prompt(req, stampFor(p, req), p.sizing(req), outputTarget)
 	if p.uuidEnabled {
 		p.graphs.claim(session, graph.blocks)
 	}
@@ -739,7 +741,9 @@ func (p *replayPoster) do(
 	// A reply with no visible text (a tool call the server withheld) is not
 	// what the model's state holds, so it is no history to continue from.
 	if m.Error == nil && m.ContentOnly+m.ReasoningOnly != "" {
-		session.record(graph.key, graph.answered(&m))
+		var turn graphTurn
+		turn, m.ReplyCorrected = graph.answered(&m, m.UsageData.OutputTokens.Count >= outputTarget, p.forceVolume)
+		session.record(graph.key, turn)
 	}
 
 	// --verify: every completed response is scored against its correct answer,
@@ -1246,10 +1250,10 @@ func (p *replayPoster) dryDo(
 		session = newGraphSession()
 	}
 	maxTokens := pickMaxTokens(req, p.outputRatio, p.minOutputTokens)
-	graph := session.prompt(req, stampFor(p, req), p.sizing(), maxTokens)
+	graph := session.prompt(req, stampFor(p, req), p.sizing(req), maxTokens)
 	canonical := graph.canonical()
 	body, _ := buildGraphBody(graph, req, p.apiType, p.model, stampFor(p, req), maxTokens, p.forceVolume, p.reasoningEffort, p.thinking)
-	session.record(graph.key, graphTurn{query: graph.query, content: graph.answerText})
+	session.record(graph.key, graphTurn{query: graph.query, content: graph.answerText, overrun: graph.overrun})
 	var ratio float64
 	if p.estimator != nil {
 		ratio = p.estimator.Observe(canonical)
@@ -1298,9 +1302,10 @@ func (p *replayPoster) dryDo(
 	}
 }
 
-// sizing is this poster's content sizing (see replaySizing).
-func (p *replayPoster) sizing() replaySizing {
-	return replaySizing{CharsPerToken: p.replayCharsPerToken, Scale: p.replayTokenScale, IDTokens: p.replayIDTokens}
+// sizing is how this poster sizes req's content (see replaySizing).
+func (p *replayPoster) sizing(req RouterReplayRequest) replaySizing {
+	sz := replaySizing{CharsPerToken: p.replayCharsPerToken, Scale: p.replayTokenScale, IDTokens: p.replayIDTokens}
+	return sz.forModel(req, p.replayModelFactors)
 }
 
 // exceedsLimitContext reports whether req is over --limit-context (limit > 0):

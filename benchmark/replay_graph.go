@@ -20,8 +20,8 @@ package benchmark
 //   - Filler. Node lines fill any input budget, so there is no separate
 //     filler text and nothing for a verifying run to add to it.
 //   - Output volume. The query names the nodes whose paths together come to the
-//     request's max_tokens, just under it, so that a correct answer is whole
-//     and as long as the capture's (see graphAnswerIDs).
+//     request's max_tokens, just over it, so that a correct answer is as long
+//     as the capture's (see graphAnswerIDs).
 //   - Verification. The whole answer is known, so whatever part of it the
 //     budget allows can be checked. Every id after the first of a line is a
 //     lookup of the one before it, at a place in the prompt unrelated to where
@@ -33,9 +33,10 @@ package benchmark
 // between runs of one model, and corruption shows as a drop.
 //
 // A turn continues the previous one from its very end. The query stays in the
-// history, the model's own output follows it as the assistant message, and the
-// new nodes come after that, so a request is its predecessor's prompt plus
-// output plus new input. Prompts are built the same with and without --verify,
+// history, its answer follows as the assistant message, and the new nodes come
+// after that, so a request is its predecessor's prompt plus output plus new
+// input. A reply that differs from the correct answer is scored as given and
+// replaced by the correct one in the history (see graphPrompt.answered). Prompts are built the same with and without --verify,
 // which decides whether answers are scored and whether ignore_eos is sent (see
 // forceVolume); nothing else in a request differs.
 //
@@ -44,9 +45,9 @@ package benchmark
 // requests agree on content exactly as far as their captured prompts agree,
 // which is all a prefix cache can share, and one seed reproduces it. A parent
 // can therefore be any earlier node, in any earlier block, except that tools and
-// system prompt do not refer to each other. Only the model's
-// output is not derived; since the correct output is, it too repeats across
-// runs as far as the model answers correctly.
+// system prompt do not refer to each other. The answers in the history are
+// derived the same way. Only what a model says besides its answer is not: its
+// reasoning, and the text ignore_eos forces after it.
 
 import (
 	"crypto/sha256"
@@ -197,10 +198,11 @@ type graphTurn struct {
 	content      string
 	reasoning    string
 	reasoningKey string
+	overrun      int // see graphPrompt.overrun
 }
 
-// graphSession is the live side of one replayed session: what the model
-// answered at each position of the captured conversation. It is keyed by
+// graphSession is the live side of one replayed session: the answered query at
+// each position of the captured conversation. It is keyed by
 // position rather than by "the previous request" because captured requests
 // fork: a side question and the user's real next turn both continue the same
 // earlier answer, and each must find it.
@@ -382,6 +384,7 @@ type graphPrompt struct {
 	query      string
 	answer     []graphPath // the correct output
 	answerText string
+	overrun    int          // answer bytes past the output budget
 	blocks     []graphBlock // the nodes defined in the prompt
 	history    []string     // live model output the prompt carries
 }
@@ -507,23 +510,23 @@ const (
 	graphExampleIDs = 8
 )
 
-// graphAnswerIDs is how many ids an answer may hold to end within maxTokens.
+// graphAnswerIDs is how many ids an answer must hold to use up maxTokens.
 //
-// The answer has to end by itself. Replies become history, and a model that
-// sees its earlier answers stop halfway through an id learns to stop there: it
-// ends later answers early, the more so the longer the conversation. An id's
-// token count varies from id to id, by about 2.5 tokens where measured, so an
-// answer's varies with the square root of its ids, and the margin is in
-// proportion to that root. It trades a few answers cut off for output volume:
-// a wider one cuts fewer and leaves every answer shorter.
+// A correct reply then runs to its budget, so output volume matches the
+// capture's and whatever is short of it is the model's doing: it stopped early
+// or answered something else. The part past the budget is never generated; the
+// history carries it (see graphPrompt.answered). An id's token count varies
+// from id to id, so an answer's varies with the square root of its ids, and the
+// margin is in proportion to that root. At this width about one reply in a
+// hundred still ends short of its budget, by a few tokens.
 func graphAnswerIDs(maxTokens int, idTokens float64) int {
 	if idTokens <= 0 {
 		idTokens = graphIDTokens
 	}
-	const margin = 3
-	// Solves ids*idTokens + margin*sqrt(ids) + 1 (the end token) = maxTokens.
-	root := (math.Sqrt(margin*margin+4*idTokens*float64(max(maxTokens-1, 0))) - margin) / (2 * idTokens)
-	return int(root * root)
+	const margin = 6
+	// Solves ids*idTokens - margin*sqrt(ids) = maxTokens.
+	root := (margin + math.Sqrt(margin*margin+4*idTokens*float64(max(maxTokens, 0)))) / (2 * idTokens)
+	return int(math.Ceil(root * root))
 }
 
 // graphPath is one line of an answer: a node, then its ancestors to the root.
@@ -588,6 +591,11 @@ func (g *graphSession) prompt(req RouterReplayRequest, stamp string, sz replaySi
 		}
 	}
 	w.key, w.credit, w.section = system.next("tools", string(w.key[:])), w.credit+systemCredit, 1
+	if sz.ModelFactor != 0 {
+		// Two instances of a session can hold the same captured messages at
+		// different sizes. An answer of one is no answer in the other.
+		w.key = w.key.next("model factor", fmt.Sprint(sz.ModelFactor))
+	}
 	example := len(w.nodes) > 1
 
 	addQuery := func(q string) {
@@ -620,6 +628,7 @@ func (g *graphSession) prompt(req RouterReplayRequest, stamp string, sz replaySi
 		}
 		t, live := g.turn(w.key)
 		if live {
+			w.credit -= t.overrun
 			p.history = append(p.history, t.content, t.reasoning)
 		} else {
 			// Nothing was generated here in this run: the capture opens with
@@ -636,8 +645,13 @@ func (g *graphSession) prompt(req RouterReplayRequest, stamp string, sz replaySi
 		w.key = w.key.next("assistant", m.contentSeed())
 	}
 	p.key = w.key
-	p.query, p.answer = w.ask(graphAnswerIDs(maxTokens, sz.IDTokens))
+	idTokens := sz.IDTokens
+	if idTokens <= 0 {
+		idTokens = graphIDTokens
+	}
+	p.query, p.answer = w.ask(graphAnswerIDs(maxTokens, idTokens))
 	p.answerText = answerText(p.answer)
+	p.overrun = max(0, len(p.answerText)-int(float64(maxTokens)/idTokens*float64(graphIDBytes)))
 	addQuery(p.query)
 	p.blocks = w.blocks
 	return p
@@ -896,11 +910,33 @@ func answerChannel(m *RequestMetrics) string {
 	return m.ReasoningOnly
 }
 
-// answered is this prompt's turn as history: its query and what the model
-// said, right or wrong. Sending a corrected answer instead would break the
-// continuation at exactly the turns worth following.
-func (p *graphPrompt) answered(m *RequestMetrics) graphTurn {
-	return graphTurn{query: p.query, content: m.ContentOnly, reasoning: m.ReasoningOnly, reasoningKey: m.ReasoningKey}
+// answered is this prompt's turn as history: its query and the correct answer,
+// which a correct reply is, as far as its budget (cut) let it get. wrong says
+// that the reply is anything else.
+//
+// A model imitates the replies it finds in its history, so a mistake left
+// there makes further ones likely, and later scores would measure that instead
+// of the server. The price is that the next request leaves the server's cached
+// state at the first difference and has the rest of the answer computed. A
+// reply cut off by its budget is completed, which leaves the cached state
+// whole, and shows the model no answer that stops halfway.
+//
+// forced says ignore_eos was set: text after the whole answer is then not the
+// model's mistake, and stays so that the next request continues it.
+func (p *graphPrompt) answered(m *RequestMetrics, cut, forced bool) (t graphTurn, wrong bool) {
+	t = graphTurn{query: p.query, content: p.answerText, overrun: p.overrun}
+	reply := strings.TrimSpace(answerChannel(m))
+	whole := reply == p.answerText || forced && strings.HasPrefix(reply, p.answerText)
+	if !whole && !(cut && strings.HasPrefix(p.answerText, reply)) {
+		return t, true
+	}
+	if whole {
+		t.content = m.ContentOnly
+	}
+	if whole || m.ContentOnly != "" {
+		t.reasoning, t.reasoningKey = m.ReasoningOnly, m.ReasoningKey
+	}
+	return t, false
 }
 
 // graphLeaks lists the node ids in resp that some kvlab prompt defined and

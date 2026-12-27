@@ -150,8 +150,11 @@ type RequestMetrics struct {
 	// EchoedReplacement: U+FFFD runes in the response not scored as garbage
 	// because the prompt carried U+FFFD too (classifyGarbageFor).
 	EchoedReplacement int
-	LeakedUUIDs       []string // ids another kvlab prompt defined and this request's did not
-	AnswerLines       int      // lines in the response
-	InvalidLines      int      // of those, lines that are no correct line of the answer
-	ExactMatch        bool     // every id due is there and every line of the response is part of the answer
+	// ReplyCorrected: the reply is not the correct answer, which stands in for
+	// it in the session's history.
+	ReplyCorrected bool
+	LeakedUUIDs    []string // ids another kvlab prompt defined and this request's did not
+	AnswerLines    int      // lines in the response
+	InvalidLines   int      // of those, lines that are no correct line of the answer
+	ExactMatch     bool     // every id due is there and every line of the response is part of the answer
 }

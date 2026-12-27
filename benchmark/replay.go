@@ -444,6 +444,9 @@ func recordReplayRequest(
 		metrics.GarbageChecked, metrics.ResponseGarbage,
 		uuidExpectedCount > 0, uuidFoundCount < uuidExpectedCount)
 	st.repro.observe(&metrics, uuidExpectedCount > 0, uuidFoundCount < uuidExpectedCount)
+	if metrics.ReplyCorrected {
+		st.repliesCorrected.Add(1)
+	}
 	if metrics.LeakChecked {
 		// Counted separately from valReqs: every completed response is scanned
 		// for leaks, but ids are due only where the budget has room for one.
@@ -597,6 +600,7 @@ func recordReplayRequest(
 			UUIDFound:            uuidFoundCount,
 			UUIDLeaked:           uuidLeakedCount,
 			UUIDExactMatch:       metrics.ExactMatch,
+			ReplyCorrected:       metrics.ReplyCorrected,
 		}
 		rec.applyVolume(&metrics)
 		rec.applyKV(&metrics)

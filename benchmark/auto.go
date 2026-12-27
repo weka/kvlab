@@ -460,6 +460,7 @@ type requestDataRecord struct {
 	UUIDFound        int      `json:"uuid_found"`
 	UUIDLeaked       int      `json:"uuid_leaked"`
 	UUIDExactMatch   bool     `json:"uuid_exact_match"`
+	ReplyCorrected   bool     `json:"reply_corrected,omitempty"`
 	ExpectedUUIDsRaw []string `json:"expected_uuids_raw,omitempty"`
 	FoundMask        []bool   `json:"found_mask,omitempty"`
 	LeakedUUIDsRaw   []string `json:"leaked_uuids_raw,omitempty"`
@@ -1368,6 +1369,7 @@ type autoState struct {
 	valExactMatchReqs    atomic.Int64 // requests answered without a mistake
 	valPresenceMissUUIDs atomic.Int64 // ids due that were not given
 	valByContext         graphByContext
+	repliesCorrected     atomic.Int64 // wrong replies the history has the correct answer in place of
 	valCrossContamUUIDs  atomic.Int64 // ids of other sessions in responses
 	valLeakCheckedReqs   atomic.Int64 // responses actually scanned for contamination — the denominator that zero belongs to
 	valBudgetShortReqs   atomic.Int64 // requests whose output budget ends before the first id due, so nothing was scored
@@ -1509,6 +1511,7 @@ type autoBenchmarkResult struct {
 	valExactMatchReqs        int64
 	valPresenceMissUUIDs     int64
 	valByContext             []string // graphByContext.lines
+	repliesCorrected         int64
 	valCrossContamUUIDs      int64
 	valLeakCheckedReqs       int64
 	valBudgetShortReqs       int64
@@ -1751,6 +1754,7 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 		for _, l := range res.valByContext {
 			fmt.Printf("   %s\n", l)
 		}
+		fmt.Printf("   Replies corrected in the history     : %d (any difference from the answer due)\n", res.repliesCorrected)
 		// A verify run keeps ignore_eos OFF (see forceVolume), so nothing here
 		// can be the one innocent thing garbage sometimes is: a model forced
 		// to keep generating past its own stop token. The classes say WHERE
@@ -2419,7 +2423,7 @@ func runSingleModelBenchmark(
 			pp.minOutputTokens = cfg.ReplayMinOutputTokens
 			pp.limitContext = cfg.LimitContext
 			pp.replayCharsPerToken = cfg.ReplayCharsPerToken
-			pp.replayTokenScale, pp.replayIDTokens = cfg.replayScale.Scale, cfg.replayScale.IDTokens
+			pp.replayTokenScale, pp.replayIDTokens, pp.replayModelFactors = cfg.replayScale.Scale, cfg.replayScale.IDTokens, cfg.replayScale.ModelFactors
 			pp.systemFirst = cfg.ReplaySystemFirst
 			pp.forceVolume = cfg.forceVolume()
 			if cfg.Verify {
@@ -3407,6 +3411,7 @@ func runSingleModelBenchmark(
 	res.valExactMatchReqs = st.valExactMatchReqs.Load()
 	res.valPresenceMissUUIDs = st.valPresenceMissUUIDs.Load()
 	res.valByContext = st.valByContext.lines()
+	res.repliesCorrected = st.repliesCorrected.Load()
 	res.valCrossContamUUIDs = st.valCrossContamUUIDs.Load()
 	res.valLeakCheckedReqs = st.valLeakCheckedReqs.Load()
 	res.valBudgetShortReqs = st.valBudgetShortReqs.Load()

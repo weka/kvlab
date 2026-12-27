@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,6 +41,10 @@ import (
 //  3. Accept a scale whose probe lands within calibrateTolerance of the
 //     captured prompt. A run that cannot get there in calibrateMaxProbes
 //     fails rather than running at a size it could not hold.
+//
+// Captured bytes per token differ between the models a capture holds, so the
+// scale is relative: a model whose text is much denser or lighter than the
+// others' gets a factor on top (replayModelFactors).
 //
 // Graph content also needs the tokens an id takes, to ask for answers of the
 // captured output size; two more probes measure it (measureIDTokens), under a
@@ -167,7 +173,7 @@ func (p *replayPoster) probePromptTokens(ctx context.Context, req RouterReplayRe
 	if p.systemFirst {
 		req = hoistSystemMessages(req)
 	}
-	sz := replaySizing{Scale: scale}
+	sz := replaySizing{Scale: scale}.forModel(req, p.replayModelFactors)
 	body, err := buildGraphBody(newGraphSession().prompt(req, nonce, sz, 1), req, p.apiType, p.model, nonce, 1, false, p.reasoningEffort, p.thinking)
 	if err != nil {
 		return 0, fmt.Errorf("build probe: %w", err)
@@ -309,6 +315,8 @@ type replaySizingResolution struct {
 	Steps  []calibrationStep
 	// IDTokens is replaySizing.IDTokens, measured on the server.
 	IDTokens float64
+	// ModelFactors is replayModelFactors of the replay file.
+	ModelFactors map[string]float64
 	// Elapsed is the wall time calibration took (0 when it did not run):
 	// setup time, outside the run's --timeout.
 	Elapsed time.Duration
@@ -340,7 +348,7 @@ func calibrateModels(ctx context.Context, cfg AutoBenchmarkConfig, models []stri
 		if errs[i] != nil {
 			fmt.Fprintf(os.Stderr, "\n[calibrate][%s] FAILED: %v\n"+
 				"[calibrate] the run is not started: its prompts would not carry the captured token volume. "+
-				"Pass --replay-token-scale=X to size explicitly (1 = byte-faithful, uncalibrated).\n\n",
+				"Pass --replay-token-scale=X to size explicitly (1 = captured bytes, uncalibrated).\n\n",
 				name, errs[i])
 			continue
 		}
@@ -375,7 +383,19 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig) (replaySizingR
 	start := time.Now()
 	cctx, cancel := context.WithTimeout(ctx, calibrateTotalTimeout)
 	defer cancel()
+	var factors map[string]float64
+	var err error
+	if poster != nil && cfg.ReplayCharsPerToken <= 0 {
+		if factors, err = replayModelFactors(cfg.RouterReplayFile); err != nil {
+			return replaySizingResolution{}, fmt.Errorf("measure captured bytes per token: %w", err)
+		}
+		for _, m := range slices.Sorted(maps.Keys(factors)) {
+			fmt.Fprintf(os.Stderr, "[calibrate][%s] requests captured from %s are sized at %.2f of the scale\n", name, m, factors[m])
+		}
+		poster.replayModelFactors = factors
+	}
 	res, err := resolveReplayScale(cctx, cfg, poster)
+	res.ModelFactors = factors
 	if err == nil && poster != nil {
 		stamp := cfg.RunID
 		if cfg.ReplayNoStamp {
