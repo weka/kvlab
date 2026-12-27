@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -653,8 +654,8 @@ func TestRenderedArgvHasNoBrokenContinuations(t *testing.T) {
 		{"realtime with cap", []string{"--set", "replay.realtime=true", "--set", "replay.concurrencyCap=512"}},
 		{"realtime with metrics urls", []string{"--set", "replay.realtime=true", "--set", "replay.vllmMetricsUrls={http://r:29000}"}},
 		{"dry run", []string{"--set", "replay.dryRun=true"}},
-		{"verify", []string{"--set", "verify.enabled=true"}},
-		{"verify with overrides", []string{"--set", "verify.enabled=true",
+		{"verify off", []string{"--set", "verify.enabled=false"}},
+		{"verify with overrides", []string{
 			"--set", "verify.forceEos=true", "--set", "verify.continueOnContamination=true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -726,6 +727,7 @@ func TestDefaultRealtimeRenderEmitsOnlyFlagsThatShippedWithIt(t *testing.T) {
 		"--admit-every": true, "--ttft-limit": true, "--ttft-window": true,
 		"--replay-skip-idle": true,
 		// Older than realtime.
+		"--verify":             true,
 		"--router-replay-file": true, "--models": true, "--timeout": true,
 		"--print-errors-threshold": true, "--save-request-data": true,
 	}
@@ -756,29 +758,34 @@ func TestDefaultRealtimeRenderEmitsOnlyFlagsThatShippedWithIt(t *testing.T) {
 	}
 }
 
-// TestVerifyFlagsRenderOnlyWhenEnabled: verify.forceEos and
-// verify.continueOnContamination are sub-options of verify.enabled — rendered
-// alone they would either fail the binary's startup validation
-// (--verify-force-eos without --verify) or silently change nothing, and a
-// chart must produce neither a crashing pod nor a value that lies about
-// having an effect.
-func TestVerifyFlagsRenderOnlyWhenEnabled(t *testing.T) {
-	out := render(t, "--set", "endpoint=http://x:8000")
-	if strings.Contains(out, "--verify") {
-		t.Error("verify flags rendered with verify.enabled=false")
-	}
-	out = render(t, "--set", "endpoint=http://x:8000", "--set", "verify.forceEos=true",
-		"--set", "verify.continueOnContamination=true")
-	if strings.Contains(out, "--verify") {
-		t.Error("verify sub-options rendered without verify.enabled; --verify-force-eos alone " +
-			"fails the binary's startup validation")
-	}
-	out = render(t, "--set", "endpoint=http://x:8000", "--set", "verify.enabled=true")
-	if !strings.Contains(out, "--verify \\") && !strings.Contains(out, "--verify \\\n") && !strings.Contains(out, "--verify ") {
-		t.Errorf("verify.enabled=true did not render --verify:\n%s", out)
-	}
-	if strings.Contains(out, "--verify-force-eos") {
-		t.Error("forceEos rendered without being set")
+// TestVerifyRendering: verification is on by default, and turning it off has to
+// reach the binary as --verify=false, because the binary verifies a replay unless told
+// not to. The sub-options render only with it: --verify-force-eos on an
+// unverified run fails the binary's startup validation.
+func TestVerifyRendering(t *testing.T) {
+	sub := []string{"--set", "verify.forceEos=true", "--set", "verify.continueOnContamination=true"}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"default", nil, []string{"--verify"}},
+		{"sub-options", sub, []string{"--verify", "--verify-force-eos", "--verify-continue-on-contamination"}},
+		{"off", []string{"--set", "verify.enabled=false"}, []string{"--verify=false"}},
+		{"off drops the sub-options", append([]string{"--set", "verify.enabled=false"}, sub...), []string{"--verify=false"}},
+		{"dry run", append([]string{"--set", "replay.dryRun=true"}, sub...), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, line := range strings.Split(render(t, tc.args...), "\n") {
+				if f := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), "\\")); strings.HasPrefix(f, "--verify") {
+					got = append(got, f)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("rendered %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

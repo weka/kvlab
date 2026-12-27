@@ -34,11 +34,13 @@ duration: "8h"
 # ── Coherency verification (--verify) ────────────────────────────────────────
 # Compares every response with the one correct answer to its query, and scans it
 # for ids that belong to other sessions. The run STOPS on the first
-# cross-contamination event (opt out below). Verify runs drop vLLM's ignore_eos so
+# cross-contamination event (opt out below). It runs without vLLM's ignore_eos so
 # that only what the model chose to write is scored: output volume conformity is
-# then about 98% (the out: part of vol= on the progress line) instead of 100%.
+# then about 99% (the out: part of vol= on the progress line) instead of 100%.
+# enabled: false scores nothing and turns ignore_eos on. A dry run
+# (replay.dryRun) gets no responses, so it is never verified.
 verify:
-  enabled: false
+  enabled: true
   # forceEos keeps ignore_eos on even under verify — deterministic output
   # volume at the cost of padding every response past its natural stop with
   # the degenerate text the coherency check exists to notice.

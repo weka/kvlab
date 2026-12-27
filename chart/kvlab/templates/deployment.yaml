@@ -41,7 +41,9 @@ spec:
                 {{- if .Values.duration }}
                 --timeout={{ .Values.duration }} \
                 {{- end }}
-                {{- if .Values.verify.enabled }}
+                {{- if not .Values.verify.enabled }}
+                --verify=false \
+                {{- else if not .Values.replay.dryRun }}
                 --verify \
                 {{- if .Values.verify.forceEos }}
                 --verify-force-eos \

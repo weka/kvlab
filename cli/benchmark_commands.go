@@ -133,6 +133,9 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 	}
 
 	c.applyRealtimeDefaults()
+	if err := c.resolveVerify(); err != nil {
+		return err
+	}
 
 	// --series is a shortcut for --start-series=N --max-series=N; enforce mutual exclusivity
 	startSeries := c.StartSeries
@@ -873,6 +876,26 @@ func (c *BenchmarkAutoOptions) validateLateSystem() error {
 	return nil
 }
 
+// resolveVerify turns --verify as given into Verify. Unset, it is on wherever
+// there is an answer to check: a router replay that sends its requests. Other
+// modes and a dry run have none, so there the default is off rather than an
+// error; asking for it explicitly still goes through validateVerify.
+//
+// Any boolean spelling is taken, because BENCHMARK_VERIFY=1 is a normal way to
+// write one.
+func (c *BenchmarkAutoOptions) resolveVerify() error {
+	if c.VerifyFlag == "" {
+		c.Verify = c.RouterReplayFile != "" && c.FromDataset == "" && c.DocsDir == "" && !c.DryRun
+		return nil
+	}
+	on, err := strconv.ParseBool(c.VerifyFlag)
+	if err != nil {
+		return fmt.Errorf("--verify=%s: want true or false", c.VerifyFlag)
+	}
+	c.Verify = on
+	return nil
+}
+
 func (c *BenchmarkAutoOptions) validateVerify() error {
 	// --verify is ROUTER-REPLAY ONLY, and says so at startup rather than
 	// running and reporting nothing.
@@ -903,25 +926,25 @@ func (c *BenchmarkAutoOptions) validateVerify() error {
 // and read as a fleet that produced no garbage.
 //
 // Only the explicit directory is refused. --dump-garbage is ON by default, so
-// erroring on it would reject every non-verify run in the tool.
+// erroring on it would reject every unverified run in the tool.
 func (c *BenchmarkAutoOptions) validateDumpGarbage() error {
 	if c.DumpMissDir != "" && !c.Verify {
-		return fmt.Errorf("--dump-miss-dir requires --verify: answers are only scored with it")
+		return fmt.Errorf("--dump-miss-dir does not work with --verify=false: answers are only scored in a verified router replay")
 	}
 	if c.DumpGarbageDir != "" && !c.Verify {
-		return fmt.Errorf("--dump-garbage-dir requires --verify: responses are only scanned for " +
-			"corruption during coherency verification, so nothing would ever be written there")
+		return fmt.Errorf("--dump-garbage-dir does not work with --verify=false: responses are only scanned for " +
+			"corruption in a verified router replay, so nothing would ever be written there")
 	}
 	return nil
 }
 
 // validateVerifyForceEOS refuses --verify-force-eos outside --verify: there it
-// would be a no-op masquerading as a choice, since a regular run already
-// forces output volume.
+// would be a no-op masquerading as a choice, since an unverified run
+// already forces output volume.
 func (c *BenchmarkAutoOptions) validateVerifyForceEOS() error {
 	if c.VerifyForceEOS && !c.Verify {
-		return fmt.Errorf("--verify-force-eos only applies with --verify; a regular benchmark " +
-			"already runs with ignore_eos on")
+		return fmt.Errorf("--verify-force-eos only applies to a verified router replay; any " +
+			"other run already has ignore_eos on")
 	}
 	return nil
 }

@@ -3946,10 +3946,10 @@ func maxInt(a, b int) int {
 // forceVolume decides whether the engine enforces the output profile
 // (vLLM's ignore_eos).
 //
-// A regular benchmark run keeps it ON: the tool's primary job is load with a
+// A run that checks no answers keeps it ON: its job is load with a
 // deterministic output volume, and what the padded tokens say is irrelevant
-// to throughput. --verify turns it OFF, because forcing generation past the
-// stop token pads every response with degenerate text — the babble, the
+// to throughput. A verified run, the default for a router replay, leaves it
+// OFF, because forcing generation past the stop token pads every response with degenerate text — the babble, the
 // guid-shaped invention, the repeated stop attempts — which is exactly the
 // noise a coherency check exists to notice, not to manufacture. The query,
 // whose answer takes about max_tokens, holds the output volume in that mode.

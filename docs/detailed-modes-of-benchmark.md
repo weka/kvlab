@@ -97,10 +97,10 @@ Mechanics are in [replay.md](replay.md#session-admission).
 ### Verification
 
 Covered in the README ([Verify mode](../README.md#verify-mode-and-performance-mode)). Flags:
-`--verify`, `--verify-continue-on-contamination`, `--verify-force-eos`,
+`--verify` (true for a router replay), `--verify-continue-on-contamination`, `--verify-force-eos`,
 `--dump-dir`, `--dump-limit` (200), `--dump-garbage` (true),
 `--dump-garbage-dir`, `--dump-miss-dir`, `--dump-miss-substituted-only`.
-`--verify` is router-replay only. Helm: `verify.enabled`, `verify.forceEos`,
+`--verify=false` turns it off and `ignore_eos` on. It is router-replay only. Helm: `verify.enabled` (true), `verify.forceEos`,
 `verify.continueOnContamination`.
 Dead-series capture and repro: `--repro-capture` (garbage), `--repro-repeat` (3), `--repro-max` (50),
 `--repro-token-ids` (true); see [repro.md](repro.md).

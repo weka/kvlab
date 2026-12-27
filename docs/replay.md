@@ -115,12 +115,12 @@ root.
 - **Output volume.** The query names nodes whose paths together come to just over
   `max_tokens`, so a correct reply is as long as the capture's output and output
   conformity below 100% comes from replies that stopped early. The tokens an id takes are measured
-  on the server at the start of the run (two small probes). Without `--verify`, `ignore_eos` is
+  on the server at the start of the run (two small probes). With `--verify=false`, `ignore_eos` is
   set as well, which makes a model that stops early go on.
-- **Verification.** Prompts are the same with and without `--verify`. The flag
-  compares each response with the correct answer, up to where the budget cut it, and
-  turns `ignore_eos` off; `--verify-force-eos` leaves it on, which scores exactly
-  the requests a run without `--verify` sends. Every ancestor is a separate lookup
+- **Verification.** On by default; `--verify=false` turns it off. It compares each
+  response with the correct answer, up to where the budget cut it, and runs with
+  `ignore_eos` off; `--verify-force-eos` turns that on, which scores exactly the
+  requests a run with `--verify=false` sends. Prompts are the same either way. Every ancestor is a separate lookup
   somewhere in the prompt, and each line starts afresh, so one wrong lookup spoils
   the rest of its line and no more. A budget that ends before the first ancestor
   (about 25 tokens) is not scored.
@@ -248,7 +248,7 @@ and as `vol=in:..,bytes:..,out:..` on the progress line:
   whose message structure is lighter than the capture's Anthropic one. Thinking
   signatures are not sent on either.
 - **output**: completion tokens over the `max_tokens` each request carried;
-  ~100% under `ignore_eos`, about 96% under `--verify`.
+  ~100% under `ignore_eos`, about 99% in a verified run, which leaves it off.
 
 Each is a sum over the requests that completed without error. The request data
 carries the operands and per-request ratios: `volume_captured_input_tokens`,

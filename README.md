@@ -134,12 +134,10 @@ curl -L -H "Authorization: Bearer $TOKEN" "https://quay.io/v2/$REPO/blobs/$LAYER
 
 ## Verify mode and performance mode
 
-The **default run has no verification** and gives the more precise performance
-numbers: `ignore_eos` stays on, so output volume is deterministic.
-
-`--verify` (router replay only) checks cache coherency during the run. Every
+**A router replay is verified by default**: it checks cache coherency during the
+run. `--verify` says the same explicitly; `--verify=false` turns it off. Every
 replayed request asks for paths through a tree its prompt defines, which has one
-correct answer (see [replay.md](docs/replay.md#content)). `--verify` compares each
+correct answer (see [replay.md](docs/replay.md#content)). Verification compares each
 response with it and scans the response for ids that belong to other sessions. It
 reports correct, wrong and missing ids, invalid answer lines, and
 `CROSS_CONTAMINATION` (a response with another session's id) beside the throughput
@@ -149,17 +147,19 @@ numbers.
   state that produced it; `--verify-continue-on-contamination` keeps it going.
   Either way the event prints in full with the `--replay-series-indices` pair that
   reproduces it.
-- `--verify` turns `ignore_eos` **off**, because forcing generation past the stop
+- A verified run has `ignore_eos` **off**, because forcing generation past the stop
   token pads responses with degenerate text a coherency check should not score.
-  Output volume conformity then sits near 90%. `--verify-force-eos` keeps `ignore_eos`
+  Output volume conformity is then about 99%. `--verify-force-eos` turns `ignore_eos`
   on when deterministic output volume matters more.
 - Corrupt responses are captured (`--dump-garbage`, on by default); `--dump-dir`
   and `--dump-miss-dir` capture more.
 
-Helm: `verify.enabled`, `verify.continueOnContamination`, `verify.forceEos`.
+**Performance mode**, `--verify=false`, checks nothing and turns `ignore_eos` on, so
+every reply runs to its full output budget and output volume is deterministic.
+Prompts are the same in both modes. The synthetic and dataset modes have no known
+answers, so nothing is checked there and `ignore_eos` is always on.
 
-Prompts are the same with and without `--verify`; only `ignore_eos` differs, as
-above.
+Helm: `verify.enabled` (true), `verify.continueOnContamination`, `verify.forceEos`.
 
 ## Router
 
