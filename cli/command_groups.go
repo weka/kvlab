@@ -35,11 +35,9 @@ func (r *RouterCommands) Init() {}
 
 // EvalCommands groups the `eval` subcommand tree.
 type EvalCommands struct {
-	SimpleTool     EvalSimpleToolCommand     `command:"simple-tool" description:"Evaluate model tool-calling capability"`
-	CacheCoherency EvalCacheCoherencyCommand `command:"coherency" alias:"cache-coherency-garbage-clean" description:"Evaluate cache coherency with garbage-padded prompts"`
+	SimpleTool EvalSimpleToolCommand `command:"simple-tool" description:"Evaluate model tool-calling capability"`
 }
 
 func (e *EvalCommands) Init() {
 	e.SimpleTool.EvalSimpleToolOptions = &EvalSimpleToolOptions{}
-	e.CacheCoherency.EvalCacheCoherencyOptions = &EvalCacheCoherencyOptions{}
 }

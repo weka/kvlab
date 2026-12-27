@@ -198,31 +198,3 @@ type EvalSimpleToolOptions struct {
 	Model       string `long:"model" description:"Model to evaluate (e.g., gemini/gemini-2.5-flash-native)" required:"yes" env:"BENCHMARK_MODEL"`
 	TargetCount int    `long:"target" description:"Target count for increment chain (number of tool calls)" default:"10" env:"BENCHMARK_TARGET"`
 }
-
-// EvalCacheCoherencyOptions contains options for the eval cache-coherency-garbage-clean subcommand
-type EvalCacheCoherencyOptions struct {
-	Model       string `long:"model" description:"Model to evaluate" required:"yes" env:"BENCHMARK_MODEL"`
-	Series      int    `long:"series" description:"Number of unique series (each with its own UUID list)" default:"1"`
-	Concurrency int    `long:"concurrency" description:"Max concurrent requests" default:"1"`
-	// GarbageCharacters and GarbageTokens intentionally have no `default` tag: a zero
-	// value means "not explicitly set" and is resolved by resolveGarbageChars(), which
-	// applies precedence + the real default (213000 characters). See resolveGarbageChars.
-	GarbageCharacters int   `long:"garbage-characters" description:"Total garbage character count in the system prompt, literal characters (default: 213000). Takes precedence over the deprecated --garbage-tokens."`
-	GarbageTokens     int   `long:"garbage-tokens" description:"DEPRECATED — use --garbage-characters instead. Approximate number of garbage tokens (N tokens ≈ N*4 characters); kept for backward compatibility and mapped internally to characters."`
-	Seed              int64 `long:"seed" description:"PRNG seed for reproducible UUID and prompt generation (0 = random, default)" default:"0"`
-	Total             int   `long:"total" description:"Total number of requests across all cycles (0 = use 2*series default). Each request picks a series in round-robin order; cycles repeat as needed for cache-warmth tests." default:"0"`
-
-	// Adversarial injection flags: exercise conditions the happy-path eval never
-	// creates (aborts / cache-resets mid-flight) so the KV-offload load-pin's
-	// guarantees get tested, not just assumed. All default to 0 (disabled), which
-	// reproduces the eval's original behavior identically.
-	AbortFraction float64 `long:"abort-fraction" description:"Fraction (0.0-1.0) of requests to cancel mid-flight (HTTP context canceled / connection closed), simulating a client disconnect while vLLM is mid-prefill or mid-load (WAITING_FOR_REMOTE_KVS) — exercises the abort-during-load pin path (has_pending_load). Aborted requests have no response to check and are excluded from coherency scoring; only their count is reported. 0 = disabled (default)." default:"0"`
-	AbortDelayMs  int     `long:"abort-delay-ms" description:"Milliseconds after sending an aborted request (see --abort-fraction) to wait before canceling it. 0 (default) = pick a random delay in [0, live cold/cycle-1 TTFT estimate) instead of a fixed value, so the cancel lands sometime during that request's expected prefill/load window." default:"0"`
-	ResetEveryN   int     `long:"reset-every-n" description:"Every N completed requests, POST vLLM's dev-mode reset_prefix_cache endpoint (?reset_external=true) — requires the server was started with VLLM_SERVER_DEV_MODE=1 — injecting a cache reset while other requests may still be mid-load. Requires --model to be a dynamic/ vLLM endpoint spec; a no-op with a warning otherwise. 0 = disabled (default)." default:"0"`
-
-	SharedPrefixPerSeries int `long:"shared-prefix-per-series" description:"Group series into cohorts of N that share one byte-identical leading garbage prefix (grouped by seriesIdx/N), so peers concurrently co-hit the same prefix-cache blocks — creating the cross-series cache reuse (peer-prefix-hit of a mid-scatter block) the fully-unique default never produces. Each series' unique UUID stamps still trail the shared prefix, so cross-contamination detection stays valid and per-series. 0 = disabled, every series fully unique (default)." default:"0"`
-
-	MaxOutputMultiplier float64 `long:"max-output-multiplier" description:"Multiplier applied to the auto-computed expected UUID-list size when sizing the response max_tokens budget (max_tokens = multiplier x expected tokens). Reasoning models (e.g. Kimi) can exhaust max_tokens on reasoning before emitting the answer; raise this to give them room to think + answer. Default 3.0 preserves the eval's original fixed 3x sizing." default:"3.0"`
-
-	FullMissingResponses bool `long:"full-missing-responses" description:"Print the FULL untruncated response content and thinking/reasoning text in the per-request failure dump, instead of the default truncated preview (200 chars content / 100 chars thinking). Opt-in — output is typically redirected to a log file, so verbose full dumps are fine. Default false preserves the current truncated behavior."`
-}

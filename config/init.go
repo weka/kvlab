@@ -63,7 +63,7 @@ func getBaseLogger() *logr.Logger {
 // var the llm package reads directly, and sets up logging/OTel.
 //
 // mode is a free-form string identifying the command (e.g. "benchmark",
-// "router_serve", "eval_cache_coherency") used only for OTel resource
+// "router_serve", "eval_simple_tool") used only for OTel resource
 // attribution.
 func Init(ctx context.Context, mode string) (context.Context, func(context.Context) error, error) {
 	if err := LoadDotEnv(); err != nil {

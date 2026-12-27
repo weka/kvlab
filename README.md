@@ -27,7 +27,7 @@ go build -o kvlab .
 ```
 kvlab benchmark auto --help
 kvlab router serve --help
-kvlab eval coherency --help
+kvlab eval simple-tool --help
 ```
 
 Released binaries, images and charts: see [Releases](#releases-and-license).

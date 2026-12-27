@@ -12,8 +12,8 @@
 
 **kvlab** is Weka's LLM benchmarking/replay CLI and its routing gateway. One binary:
 
-- `kvlab` (root `main.go`, `cli/`) — capture/replay traffic, run coherency evals,
-  benchmark real or replayed workloads against any OpenAI-compatible endpoint.
+- `kvlab` (root `main.go`, `cli/`) — capture/replay traffic, benchmark real or replayed
+  workloads against any OpenAI-compatible endpoint.
 - `router/` — the routing gateway behind `kvlab router serve`, fronting a vLLM fleet with
   prefix-cache-affinity routing, plus a GPU-less mock vLLM fleet (`cmd/mock-vllm`) for
   developing and load-testing router policies without hardware.
@@ -23,7 +23,7 @@
 | Doc | What it covers |
 |-----|----------------|
 | **[docs/router.md](../docs/router.md)** | The router: routes, pools, signals, the three supported deployments, CLI and Helm for each |
-| **[README.md](../README.md)** | Build, CLI usage, replay benchmark, coherency eval, deployment — **read this first** |
+| **[README.md](../README.md)** | Build, CLI usage, replay benchmark, deployment — **read this first** |
 | [CLAUDE.md](../CLAUDE.md) | Commit convention (Conventional Commits, gates releases), versioning, build/test policy |
 
 ## Navigation

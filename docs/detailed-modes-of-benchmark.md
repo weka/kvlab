@@ -10,12 +10,12 @@ Contents: [1. Varying a real-time replay](#1-varying-a-real-time-replay) |
 [2. Fixed-pool replay](#2-fixed-pool-replay) |
 [3. Synthetic and dataset modes](#3-synthetic-and-dataset-modes) |
 [4. Throughput command](#4-throughput-command) |
-[5. Eval commands](#5-eval-commands) |
+[5. Eval command](#5-eval-command) |
 [6. Report commands](#6-report-commands) |
 [7. Helm values](#7-helm-values)
 
 Command tree: `benchmark` (`auto`, `throughput`, `visualize`, `visualize-merge`,
-`timeline`) and `eval` (`simple-tool`, `coherency`). Global options (all
+`timeline`) and `eval` (`simple-tool`). Global options (all
 commands): `--stderr-logs`, `--log-format text|json`, `--log-http-requests`,
 `--json-output`, `--tmp-dir`.
 
@@ -233,56 +233,9 @@ kvlab benchmark throughput --models http://YOUR-LLM-HOST:8000 \
 | `--high-series-check N` | 0 (off) | After the main run, measure warm prefill at N series. |
 | `--timeout`, `--question` | | Run limit; question text. |
 
-## 5. Eval commands
+## 5. Eval command
 
-### `kvlab eval coherency`
-
-Verifies that an inference server's prefix/KV cache returns correct bytes, not
-just fast ones. Each series gets a large garbage-padded system prompt (213,000
-characters by default) with a list of unique UUID stamps scattered through it;
-the model's only job is to echo its own comma-joined UUID list. Any deviation is
-evidence of cache corruption, not model weakness.
-
-```
-kvlab eval coherency \
-  --model dynamic/http://YOUR-LLM-HOST:8000,type=openai_vllm \
-  --series 256 --shared-prefix-per-series 4 --abort-fraction 0.1
-```
-
-**Cycles.** With `--total` unset the run sends `2 x series` requests: cycle 1
-sends each unique prompt cold, cycle 2 re-sends the identical prompts so they
-should be served from cache. The report prints mean cold TTFT (cycle 1) against
-mean warm TTFT (cycle 2) and an implicit hit rate (a cycle-2 request counts as a
-hit when its TTFT is at most 50% of the cycle-1 mean).
-
-**Report classes.** `UUID_MISSING_FLAKY`: an expected UUID is absent (truncated
-or corrupted prefill, or a block served from the wrong content).
-`CROSS_CONTAMINATION`: a UUID of a different series appears, a KV or scheduling
-leak and the worst class. `NOT_EXACT`: all UUIDs correct but extra prose or
-whitespace. `ERROR`: the request failed.
-
-**Shared cache.** `--shared-prefix-per-series N` groups series into cohorts of N
-sharing one byte-identical leading garbage prefix, so peers co-hit the same
-prefix-cache blocks; each series' UUID stamps still trail it, so contamination
-detection stays per-series. Default 0: every series fully unique. The shared
-block carries a per-run nonce, so a run reads only KV it wrote itself.
-
-**Adversarial aborts.** `--abort-fraction F` cancels that fraction of requests
-mid-flight (connection closed during prefill or KV load). Aborted requests are
-excluded from scoring; only their count is reported. `--abort-delay-ms` fixes
-the delay (default 0: random within the live cold-TTFT estimate).
-
-Other flags: `--series` (1), `--concurrency` (1; raise it to create contention),
-`--total`, `--seed` (0 = random), `--garbage-characters` (213000; the older
-`--garbage-tokens` maps to characters at 4 per token), `--reset-every-n` (POST
-vLLM's dev-mode `reset_prefix_cache` every N completed requests; needs
-`VLLM_SERVER_DEV_MODE=1`), `--max-output-multiplier` (3.0; response `max_tokens`
-budget for reasoning models), `--full-missing-responses` (untruncated failure
-dumps). Alias: `cache-coherency-garbage-clean`.
-
-### `kvlab eval simple-tool`
-
-Evaluates tool-calling: the model must drive an increment tool through a chain of
+`kvlab eval simple-tool` evaluates tool-calling: the model must drive an increment tool through a chain of
 calls. `--model` (required, any model spec) and `--target` (default 10, number of
 tool calls in the chain).
 

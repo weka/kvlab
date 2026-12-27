@@ -74,8 +74,8 @@ func InvokeChat(ctx context.Context, chatGetter *llm.ChatGetter, toolset *tools.
 // merges each tool's own usage (if any) into usage as a sub-execution, and
 // returns the callID->result map Chat.Respond expects.
 //
-// toolset may be nil — a call site that never configured tools (e.g. the
-// coherency eval) still has to handle a model emitting tool_calls anyway;
+// toolset may be nil — a call site that never configured tools still has to
+// handle a model emitting tool_calls anyway;
 // GetToolByName is nil-safe and reports "not found" for every name in that
 // case. That is a MODEL behaviour to record in the tool result and let the
 // caller's normal scoring see, not a process failure — it must never panic.
@@ -134,8 +134,8 @@ const missingToolWarnInterval = 5 * time.Second
 // warnMissingTool logs (rate-limited) that a model called a tool this run
 // never made available — either no ToolSet was configured for the call site
 // at all, or the set doesn't contain this name. This is expected, recoverable
-// model behaviour (e.g. an agentic model probing for tools in a plain-recite
-// eval), not a bug, so it is a warning rather than an error.
+// model behaviour (e.g. an agentic model probing for tools), not a bug, so it is
+// a warning rather than an error.
 func warnMissingTool(modelName, toolName string) {
 	now := time.Now().UnixNano()
 	last := lastMissingToolWarnNs.Load()

@@ -234,8 +234,8 @@ type AutoBenchmarkConfig struct {
 	// query's correct answer and scans it for other sessions' ids; see
 	// replay_graph.go. The CLI rejects it with any other mode.
 	Verify bool
-	// Seed seeds the UUID generator (see newUUIDGenerator); 0 = crypto/rand
-	// (non-deterministic across runs).
+	// Seed makes a run's generated content reproducible (see run_seed.go);
+	// 0 = a new random seed for every run.
 	Seed int64
 	// graphs names the owner of a leaked id in a --verify run.
 	graphs *graphOwners
