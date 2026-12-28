@@ -64,8 +64,6 @@ func InvokeChat(ctx context.Context, chatGetter *llm.ChatGetter, toolset *tools.
 	}
 
 	usage.ModelName = modelName
-	usage.TotalCost = usage.InputTokens.Cost + usage.OutputTokens.Cost +
-		usage.CachedTokens.Cost + usage.ReasoningTokens.Cost
 
 	return &ChatInvokeResult{Content: response.Content, Usage: usage}, nil
 }
@@ -151,11 +149,17 @@ func warnMissingTool(modelName, toolName string) {
 
 // accumulateUsage adds one LLM response's token usage into usage, pricing it
 // via modelInfo — mirrors agents.Chatbot.addUsage's bucket-by-bucket cost math.
+// The bucket costs are always the table-price estimate; TotalCost is the
+// authoritative USD total — the provider-reported charge when the response
+// carried one, the estimate otherwise.
 func accumulateUsage(usage *tools.ExecutionUsageData, modelInfo llm.ModelInfo, u llm.UsageData) {
 	usage.InputTokens.Count += u.PromptTokens
 	usage.OutputTokens.Count += u.CompletionTokens
 	usage.CachedTokens.Count += u.CachedTokens
 	usage.ReasoningTokens.Count += u.ReasoningTokens
+
+	inputBefore, outputBefore := usage.InputTokens.Cost, usage.OutputTokens.Cost
+	cachedBefore, reasoningBefore := usage.CachedTokens.Cost, usage.ReasoningTokens.Cost
 
 	// Anthropic-specific: cache_creation tokens (5-min TTL write) are billed
 	// as input tokens at a dedicated rate.
@@ -168,6 +172,15 @@ func accumulateUsage(usage *tools.ExecutionUsageData, modelInfo llm.ModelInfo, u
 	usage.OutputTokens.Cost += float64(u.CompletionTokens) * modelInfo.OutputCostPerMillion / 1_000_000
 	usage.CachedTokens.Cost += float64(u.CachedTokens) * modelInfo.CachedCostPerMillion / 1_000_000
 	usage.ReasoningTokens.Cost += float64(u.ReasoningTokens) * modelInfo.OutputCostPerMillion / 1_000_000
+
+	if u.Cost != nil {
+		usage.TotalCost += *u.Cost
+	} else {
+		usage.TotalCost += (usage.InputTokens.Cost - inputBefore) +
+			(usage.OutputTokens.Cost - outputBefore) +
+			(usage.CachedTokens.Cost - cachedBefore) +
+			(usage.ReasoningTokens.Cost - reasoningBefore)
+	}
 
 	usage.RequestCount++
 }

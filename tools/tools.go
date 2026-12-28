@@ -32,7 +32,10 @@ type TokenUsage struct {
 type ExecutionUsageData struct {
 	RequestCount int `json:"request_count"`
 
-	// Token usage with cost breakdown - these are the source of truth
+	// Token usage with cost breakdown. The four bucket costs are the
+	// table-price estimate for the tokens in each bucket; TotalCost is the
+	// authoritative USD total — the provider-reported charge when the
+	// response carried one, the sum of the bucket estimates otherwise.
 	InputTokens     TokenUsage           `json:"input_tokens"`             // Prompt tokens with cost
 	OutputTokens    TokenUsage           `json:"output_tokens"`            // Completion tokens with cost
 	CachedTokens    TokenUsage           `json:"cached_tokens"`            // Cached tokens with cost

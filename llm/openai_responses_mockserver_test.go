@@ -107,7 +107,7 @@ func TestOpenAIResponsesMockServer_UsageWithCachedTokens(t *testing.T) {
 	if resp.Usage.ReasoningTokens != 15 {
 		t.Errorf("expected ReasoningTokens=15, got %d", resp.Usage.ReasoningTokens)
 	}
-	if resp.Usage.Cost != 0.95 {
+	if resp.Usage.Cost == nil || *resp.Usage.Cost != 0.95 {
 		t.Errorf("expected Cost=0.95, got %v", resp.Usage.Cost)
 	}
 }
@@ -127,8 +127,8 @@ func TestOpenAIResponsesMockServer_UsageWithoutCost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Request failed: %v", err)
 	}
-	if resp.Usage.Cost != 0 {
-		t.Errorf("expected Cost=0 when the server reports none, got %v", resp.Usage.Cost)
+	if resp.Usage.Cost != nil {
+		t.Errorf("expected no reported Cost when the server sends none, got %v", *resp.Usage.Cost)
 	}
 }
 

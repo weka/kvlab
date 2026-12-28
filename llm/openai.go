@@ -227,8 +227,8 @@ func (p openaiChatProtocol) readResponse(ctx context.Context, body io.Reader, st
 			if kv := streamResp.Usage.KV(); kv != nil {
 				usageData.KV = kv
 			}
-			if streamResp.Usage.Cost != nil {
-				usageData.Cost = *streamResp.Usage.Cost
+			if v, ok := streamResp.Usage.Cost.Value(); ok {
+				usageData.Cost = &v
 			}
 		}
 		if streamResp.SGLExt != nil && streamResp.SGLExt.CachedTokensDetails != nil {
@@ -376,9 +376,40 @@ type OpenAIUsage struct {
 	CompletionDetails *OpenAICompletionTokenDetails `json:"completion_tokens_details,omitempty"`
 	// Timings is vLLM's vllm_request_timings (--enable-request-kv-details).
 	Timings *RequestTimings `json:"vllm_request_timings,omitempty"`
-	// Cost is OpenRouter's provider-reported USD charge. Pointer so an absent
-	// field (every other server) stays distinguishable from a legitimate 0.
-	Cost *float64 `json:"cost,omitempty"`
+	// Cost is the provider-reported USD charge when the server reports one;
+	// Value reports ok=false otherwise.
+	Cost ReportedCost `json:"cost"`
+}
+
+// ReportedCost is a provider-reported USD charge: a JSON number, or absent /
+// not a number. OpenAI-compatible servers disagree on usage.cost's meaning
+// (Perplexity sends an object with total_cost), so a non-number must never
+// fail decoding of the rest of the usage; it just leaves the cost not
+// reported. Pointer-free with a Set flag so "absent" (including null) cannot
+// be mistaken for a reported $0.
+type ReportedCost struct {
+	USD float64
+	Set bool
+}
+
+// Value returns the reported charge and whether the server reported one.
+func (c ReportedCost) Value() (float64, bool) { return c.USD, c.Set }
+
+// UnmarshalJSON reads a JSON number as a reported charge and ignores any
+// other shape (null, string, object, array, bool) as not reported. A plain
+// float64 field would also accept null as 0 and an object would fail the
+// whole response's decode.
+func (c *ReportedCost) UnmarshalJSON(b []byte) error {
+	t := bytes.TrimSpace(b)
+	if len(t) == 0 || (t[0] != '-' && (t[0] < '0' || t[0] > '9')) {
+		return nil
+	}
+	var v float64
+	if err := json.Unmarshal(t, &v); err != nil {
+		return nil
+	}
+	c.USD, c.Set = v, true
+	return nil
 }
 
 // KV returns the per-request KV details vLLM attached to this usage, or nil.

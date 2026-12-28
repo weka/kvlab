@@ -237,9 +237,9 @@ type ResponsesUsage struct {
 	TotalTokens         int                          `json:"total_tokens"`
 	InputTokensDetails  *ResponsesInputTokenDetails  `json:"input_tokens_details,omitempty"`
 	OutputTokensDetails *ResponsesOutputTokenDetails `json:"output_tokens_details,omitempty"`
-	// Cost is OpenRouter's provider-reported USD charge. Pointer so an absent
-	// field (every other server) stays distinguishable from a legitimate 0.
-	Cost *float64 `json:"cost,omitempty"`
+	// Cost is the provider-reported USD charge when the server reports one;
+	// Value reports ok=false otherwise.
+	Cost ReportedCost `json:"cost"`
 }
 
 type ResponsesInputTokenDetails struct {
@@ -352,8 +352,8 @@ func (p openaiResponsesProtocol) readResponse(ctx context.Context, body io.Reade
 				if u.OutputTokensDetails != nil {
 					usageData.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
 				}
-				if u.Cost != nil {
-					usageData.Cost = *u.Cost
+				if v, ok := u.Cost.Value(); ok {
+					usageData.Cost = &v
 				}
 			}
 			// The final output carries each call's name.
