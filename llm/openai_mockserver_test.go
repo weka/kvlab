@@ -82,6 +82,7 @@ func TestOpenAIMockServer_UsageWithCachedTokens(t *testing.T) {
 			CompletionTokens: 30,
 			CachedTokens:     150,
 			ReasoningTokens:  10,
+			Cost:             0.95,
 		},
 	})
 	defer srv.Close()
@@ -104,6 +105,29 @@ func TestOpenAIMockServer_UsageWithCachedTokens(t *testing.T) {
 	}
 	if resp.Usage.ReasoningTokens != 10 {
 		t.Errorf("expected ReasoningTokens=10, got %d", resp.Usage.ReasoningTokens)
+	}
+	if resp.Usage.Cost != 0.95 {
+		t.Errorf("expected Cost=0.95, got %v", resp.Usage.Cost)
+	}
+}
+
+func TestOpenAIMockServer_UsageWithoutCost(t *testing.T) {
+	srv := mockserver.NewOpenAIMockServer([]mockserver.OpenAIMockTurn{
+		{
+			Content:          "response",
+			PromptTokens:     200,
+			CompletionTokens: 30,
+		},
+	})
+	defer srv.Close()
+
+	client := newOpenAITestClient(srv.BaseURL)
+	resp, err := client.Request(context.Background(), []ContentPart{&TextContent{Text: "test"}}, nil)
+	if err != nil {
+		t.Fatalf("Request failed: %v", err)
+	}
+	if resp.Usage.Cost != 0 {
+		t.Errorf("expected Cost=0 when the server reports none, got %v", resp.Usage.Cost)
 	}
 }
 

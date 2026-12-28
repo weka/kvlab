@@ -30,8 +30,9 @@ type OpenAIMockTurn struct {
 	// Token counts
 	PromptTokens     int
 	CompletionTokens int
-	CachedTokens     int // reported in prompt_tokens_details.cached_tokens
-	ReasoningTokens  int // reported in completion_tokens_details.reasoning_tokens
+	CachedTokens     int     // reported in prompt_tokens_details.cached_tokens
+	ReasoningTokens  int     // reported in completion_tokens_details.reasoning_tokens
+	Cost             float64 // reported as usage.cost when non-zero
 }
 
 // OpenAIMockServer wraps httptest.Server and serves scripted OpenAI-style SSE responses.
@@ -241,22 +242,27 @@ func (s *OpenAIMockServer) handleChatCompletions(w http.ResponseWriter, r *http.
 		completionTokens = len(turn.Content)/4 + 1
 	}
 
+	usage := map[string]interface{}{
+		"prompt_tokens":     promptTokens,
+		"completion_tokens": completionTokens,
+		"total_tokens":      promptTokens + completionTokens,
+		"prompt_tokens_details": map[string]interface{}{
+			"cached_tokens": turn.CachedTokens,
+			"audio_tokens":  0,
+		},
+		"completion_tokens_details": map[string]interface{}{
+			"reasoning_tokens": turn.ReasoningTokens,
+		},
+	}
+	if turn.Cost != 0 {
+		usage["cost"] = turn.Cost
+	}
+
 	writeOpenAISSE(w, flusher, map[string]interface{}{
 		"id":      msgID,
 		"object":  "chat.completion.chunk",
 		"choices": []interface{}{},
-		"usage": map[string]interface{}{
-			"prompt_tokens":     promptTokens,
-			"completion_tokens": completionTokens,
-			"total_tokens":      promptTokens + completionTokens,
-			"prompt_tokens_details": map[string]interface{}{
-				"cached_tokens": turn.CachedTokens,
-				"audio_tokens":  0,
-			},
-			"completion_tokens_details": map[string]interface{}{
-				"reasoning_tokens": turn.ReasoningTokens,
-			},
-		},
+		"usage":   usage,
 	})
 
 	fmt.Fprintf(w, "data: [DONE]\n\n")

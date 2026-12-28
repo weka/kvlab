@@ -227,6 +227,9 @@ func (p openaiChatProtocol) readResponse(ctx context.Context, body io.Reader, st
 			if kv := streamResp.Usage.KV(); kv != nil {
 				usageData.KV = kv
 			}
+			if streamResp.Usage.Cost != nil {
+				usageData.Cost = *streamResp.Usage.Cost
+			}
 		}
 		if streamResp.SGLExt != nil && streamResp.SGLExt.CachedTokensDetails != nil {
 			usageData.CachedDetails = streamResp.SGLExt.CachedTokensDetails
@@ -373,6 +376,9 @@ type OpenAIUsage struct {
 	CompletionDetails *OpenAICompletionTokenDetails `json:"completion_tokens_details,omitempty"`
 	// Timings is vLLM's vllm_request_timings (--enable-request-kv-details).
 	Timings *RequestTimings `json:"vllm_request_timings,omitempty"`
+	// Cost is OpenRouter's provider-reported USD charge. Pointer so an absent
+	// field (every other server) stays distinguishable from a legitimate 0.
+	Cost *float64 `json:"cost,omitempty"`
 }
 
 // KV returns the per-request KV details vLLM attached to this usage, or nil.

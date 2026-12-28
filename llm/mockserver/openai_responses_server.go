@@ -31,8 +31,9 @@ type OpenAIResponsesMockTurn struct {
 	// Token counts
 	InputTokens     int
 	OutputTokens    int
-	CachedTokens    int // in input_tokens_details.cached_tokens
-	ReasoningTokens int // in output_tokens_details.reasoning_tokens
+	CachedTokens    int     // in input_tokens_details.cached_tokens
+	ReasoningTokens int     // in output_tokens_details.reasoning_tokens
+	Cost            float64 // in usage.cost when non-zero
 }
 
 // OpenAIResponsesMockServer wraps httptest.Server and serves scripted Responses API SSE.
@@ -219,6 +220,21 @@ func (s *OpenAIResponsesMockServer) handleResponses(w http.ResponseWriter, r *ht
 	}
 
 	// response.completed with usage and output
+	usage := map[string]interface{}{
+		"input_tokens":  inputTokens,
+		"output_tokens": outputTokens,
+		"total_tokens":  inputTokens + outputTokens,
+		"input_tokens_details": map[string]interface{}{
+			"cached_tokens": turn.CachedTokens,
+		},
+		"output_tokens_details": map[string]interface{}{
+			"reasoning_tokens": turn.ReasoningTokens,
+		},
+	}
+	if turn.Cost != 0 {
+		usage["cost"] = turn.Cost
+	}
+
 	writeOpenAIResponsesSSE(w, flusher, map[string]interface{}{
 		"type": "response.completed",
 		"response": map[string]interface{}{
@@ -227,17 +243,7 @@ func (s *OpenAIResponsesMockServer) handleResponses(w http.ResponseWriter, r *ht
 			"status": "completed",
 			"model":  "mock-model",
 			"output": outputItems,
-			"usage": map[string]interface{}{
-				"input_tokens":  inputTokens,
-				"output_tokens": outputTokens,
-				"total_tokens":  inputTokens + outputTokens,
-				"input_tokens_details": map[string]interface{}{
-					"cached_tokens": turn.CachedTokens,
-				},
-				"output_tokens_details": map[string]interface{}{
-					"reasoning_tokens": turn.ReasoningTokens,
-				},
-			},
+			"usage":  usage,
 		},
 	})
 

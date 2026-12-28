@@ -72,6 +72,10 @@ type UsageData struct {
 	// KV is vLLM's per-request KV provenance and engine timings
 	// (--enable-request-kv-details); nil when the server reported none.
 	KV *KVDetails `json:"kv,omitempty"`
+	// Cost is the provider-reported charge in USD for this request, when the
+	// provider reports one; 0 when it does not (the caller may fall back to
+	// its own price table).
+	Cost float64 `json:"cost,omitempty"`
 }
 
 // CachedTokensDetails is SGLang's per-tier split of a request's cached prompt
