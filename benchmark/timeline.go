@@ -36,6 +36,7 @@ const (
 	segUnattributed   = 12 // sent, but not yet in the engine's clock: network / frontend
 	segWaited         = 13 // renderer only: all wait kinds merged
 	segRetry429       = 14 // client backoff after the fleet shed the request with a 429
+	segRetryStatus    = 15 // client wait-out after a 5xx (--retry-statuses)
 )
 
 // Per-request flag bits.
@@ -65,6 +66,7 @@ type timelineKind struct {
 var timelineKinds = []timelineKind{
 	{segWaitClient, "wait_client", "client wait (concurrency limit)", "#b8c0c8"},
 	{segRetry429, "wait_429", "429 shed / backoff", "#d65db1"},
+	{segRetryStatus, "wait_5xx", "5xx unavailable / backoff", "#c98a3c"},
 	{segWaitOther, "wait_other", "engine queue: other limits", "#5b646d"},
 	{segWaitKV, "wait_kv", "engine queue: no free KV blocks", "#f08a3c"},
 	{segUnattributed, "wait_unattributed", "unattributed wait (network / frontend)", "#a08f7a"},
@@ -199,24 +201,33 @@ func splitPrefill(prefillMs, kvFetchMs float64, src *llm.TokenSources) []tlSeg {
 // Without engine timings the client's first-token time is the prefill span
 // (split by source when sources are known, e.g. SGLang) and the rest decode;
 // whatever wait preceded it cannot be separated from prefill.
-func timelineSegments(clientWaitMs, retryMs, e2eMs, ttftMs float64, isErr bool, kv *llm.KVDetails) (segs []tlSeg, truncated bool) {
+func timelineSegments(clientWaitMs, retryMs, e2eMs, ttftMs float64, isErr bool, kv *llm.KVDetails, retryStatusMs float64) (segs []tlSeg, truncated bool) {
 	if e2eMs < 0 {
 		e2eMs = 0
 	}
-	// The 429 backoff is inside e2e and TTFT (the client waited it), but the
-	// engine only ever saw the attempt that was admitted: take it out first so
-	// it is not misread as unattributed time.
-	if retryMs > e2eMs {
-		retryMs = e2eMs
+	// The 429 backoff and the 5xx wait-out are inside e2e and TTFT (the client
+	// waited them), but the engine only ever saw the attempt that was
+	// admitted: take them out first so they are not misread as unattributed
+	// time. They are separate segments because they are different stories —
+	// one is a full fleet queueing, the other an unavailable fleet.
+	if retryMs+retryStatusMs > e2eMs {
+		scale := 1.0
+		if d := retryMs + retryStatusMs; d > 0 {
+			scale = e2eMs / d
+		}
+		retryMs, retryStatusMs = retryMs*scale, retryStatusMs*scale
 	}
 	if retryMs < 0 {
 		retryMs = 0
 	}
-	e2eMs -= retryMs
-	if ttftMs > retryMs {
-		ttftMs -= retryMs
+	if retryStatusMs < 0 {
+		retryStatusMs = 0
 	}
-	if clientWaitMs > 0 || retryMs > 0 {
+	e2eMs -= retryMs + retryStatusMs
+	if ttftMs > retryMs+retryStatusMs {
+		ttftMs -= retryMs + retryStatusMs
+	}
+	if clientWaitMs > 0 || retryMs > 0 || retryStatusMs > 0 {
 		defer func() {
 			var lead []tlSeg
 			if clientWaitMs > 0 {
@@ -224,6 +235,9 @@ func timelineSegments(clientWaitMs, retryMs, e2eMs, ttftMs float64, isErr bool, 
 			}
 			if retryMs > 0 {
 				lead = append(lead, tlSeg{segRetry429, retryMs})
+			}
+			if retryStatusMs > 0 {
+				lead = append(lead, tlSeg{segRetryStatus, retryStatusMs})
 			}
 			segs = append(lead, segs...)
 		}()
@@ -288,7 +302,8 @@ func timelineFromRecord(r requestDataRecord, t0 int64) timelineReq {
 	cw := clientWaitMs(r)
 	tp := float64(r.ThinkPauseMs)
 	rw := float64(r.RetryWaitMs)
-	segs, trunc := timelineSegments(cw, rw, e2e, r.TTFT, r.IsError, r.KV)
+	rsw := float64(r.RetryStatusWaitMs)
+	segs, trunc := timelineSegments(cw, rw, e2e, r.TTFT, r.IsError, r.KV, rsw)
 	tr := timelineReq{
 		Series: r.SeriesNum,
 		Turn:   r.Turn,

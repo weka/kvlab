@@ -184,6 +184,19 @@ spec:
                 {{- if .Values.replay.printErrorsThreshold }}
                 --print-errors-threshold={{ .Values.replay.printErrorsThreshold }} \
                 {{- end }}
+                {{- with .Values.replay.maxConsecutiveFailures }}
+                --max-consecutive-failures={{ . | int64 }} \
+                {{- end }}
+                {{- with .Values.replay.retryStatuses }}
+                --retry-statuses={{ . | quote }} \
+                {{- end }}
+                {{- with .Values.replay.maxRetries }}
+                --max-retries={{ . | int64 }} \
+                {{- end }}
+                {{- with .Values.replay.retryDelay }}
+                --retry-delay={{ . }} \
+                {{- end }}
+
                 {{- if .Values.replay.stderrLogs }}
                 --stderr-logs \
                 {{- end }}

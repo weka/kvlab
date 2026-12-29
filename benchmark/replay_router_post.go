@@ -72,10 +72,19 @@ type replayPoster struct {
 	// rather than a constant so a test can exercise the give-up path without
 	// waiting 30 real seconds.
 	retryBudget time.Duration
-	runID       string
-	dryRun      bool
-	estimator   *cacheEstimator
-	dryRates    struct {
+	// statusRetryStatuses is the set of upstream statuses the client waits out
+	// and re-sends. Separate from the 429 capacity backoff above: a shed clears
+	// in milliseconds while a fleet with no healthy backend takes seconds to
+	// minutes, so this one is counted rather than timed. Empty statuses with
+	// statusRetryMax 0 (both defaults) mean every non-2xx is recorded as the
+	// error it is, exactly as before — see --retry-statuses / --max-retries.
+	statusRetryStatuses map[int]bool
+	statusRetryMax      int
+	statusRetryDelayReq time.Duration
+	runID               string
+	dryRun              bool
+	estimator           *cacheEstimator
+	dryRates            struct {
 		coldTPS   int
 		warmTPS   int
 		outputTPS int
@@ -453,6 +462,49 @@ func backoff429(base, spent, budget time.Duration) (time.Duration, bool) {
 	return wait, true
 }
 
+// statusRetryPlan decides whether a non-2xx answer should be waited out and
+// re-sent, and for how long: true only when the status is in the configured set
+// and fewer than the configured number of retries have been spent. This is the
+// unavailable-fleet policy, separate from the 429 backoff — a 429 says the fleet
+// is FULL and recovers in milliseconds, while a 5xx says it cannot serve at all
+// and recovers in seconds to minutes, which is why one is timed by a budget and
+// this one is counted.
+//
+// Off (retry=false) for every status the operator has not opted into, so a run
+// that configures nothing behaves exactly as it always did.
+func (p *replayPoster) statusRetryPlan(status, alreadyRetried int) (bool, time.Duration) {
+	if p.statusRetryMax <= 0 || !p.statusRetryStatuses[status] || alreadyRetried >= p.statusRetryMax {
+		return false, 0
+	}
+	if p.statusRetryDelayReq <= 0 {
+		return false, 0
+	}
+	return true, statusRetryDelay(p.statusRetryDelayReq)
+}
+
+// statusRetryDelay jitters the configured sleep by +/-20%. The requests that
+// failed together did so because the fleet was down at the same moment; without
+// jitter they would come back in one burst and arrive together again.
+func statusRetryDelay(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
+}
+
+// applyStatusRetry installs the unavailable-fleet retry policy on the poster.
+// Called from every poster construction site (the multi-endpoint picker, the
+// single-endpoint fallback and calibration) so the three cannot drift.
+func (p *replayPoster) applyStatusRetry(cfg AutoBenchmarkConfig) {
+	if cfg.MaxRetries <= 0 {
+		return
+	}
+	set := make(map[int]bool, len(cfg.RetryStatuses))
+	for _, code := range cfg.RetryStatuses {
+		set[code] = true
+	}
+	p.statusRetryStatuses = set
+	p.statusRetryMax = cfg.MaxRetries
+	p.statusRetryDelayReq = cfg.RetryDelay
+}
+
 // sendOnce POSTs bodyBytes to url with the poster's auth/accept headers.
 func (p *replayPoster) sendOnce(ctx context.Context, url string, bodyBytes []byte, stream bool, xRequestID string) (*http.Response, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyBytes))
@@ -572,6 +624,12 @@ func (p *replayPoster) do(
 	var attemptURL string
 	var retryWait time.Duration
 	var retries int
+	// statusWait is the time spent on 5xx retries (the failed attempt plus
+	// its sleep). It is folded into TotalResponseTime and TTFT at the end,
+	// and excluded from the 429 budget above so the two policies cannot
+	// starve each other.
+	var statusWait time.Duration
+	var statusRetries int
 	attemptStart := startTime
 	backoff := retry429Initial
 
@@ -591,6 +649,8 @@ func (p *replayPoster) do(
 					Error:             err,
 					Retries429:        retries,
 					RetryWait:         retryWait,
+					RetriesStatus:     statusRetries,
+					RetryStatusWait:   statusWait,
 					TotalResponseTime: time.Since(startTime),
 				}
 			}
@@ -618,9 +678,38 @@ func (p *replayPoster) do(
 		}
 
 		if resp.StatusCode != http.StatusTooManyRequests {
+			if retry, wait := p.statusRetryPlan(resp.StatusCode, statusRetries); retry {
+				io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				select {
+				case <-ctx.Done():
+					return RequestMetrics{
+						RequestNum:        int(st.totalCompleted.Load()) + 1,
+						SeriesNum:         seriesNum,
+						CycleNum:          turnIdx,
+						SeriesGUID:        sessionID + ":" + instanceID,
+						XRequestID:        xRequestID,
+						Error:             classifyRequestErr(ctx, ctx.Err(), reqLimit, time.Since(startTime), gotResponse, &RequestMetrics{}),
+						Retries429:        retries,
+						RetryWait:         retryWait,
+						RetriesStatus:     statusRetries,
+						RetryStatusWait:   statusWait,
+						TotalResponseTime: time.Since(startTime),
+					}
+				case <-time.After(wait):
+				}
+				// Whole cycle (the refused attempt plus its sleep), so the wait is
+				// not misattributed as engine time in the timeline or in TTFT.
+				statusWait += time.Since(attemptStart)
+				statusRetries++
+				continue
+			}
 			break
 		}
-		wait, ok := backoff429(backoff, time.Since(startTime), p.retryBudget)
+		// The 429 budget is what the caller spent waiting on SHEDS, not on
+		// unavailable-time: a fleet that was down for longer than the budget
+		// and is now up but saturated must still get its shed waited out.
+		wait, ok := backoff429(backoff, time.Since(startTime)-statusWait, p.retryBudget)
 		if !ok {
 			// Budget exhausted: keep this 429 and let it be recorded as the
 			// error it now genuinely is.
@@ -640,6 +729,8 @@ func (p *replayPoster) do(
 				Error:             classifyRequestErr(ctx, ctx.Err(), reqLimit, time.Since(startTime), gotResponse, &RequestMetrics{}),
 				Retries429:        retries,
 				RetryWait:         retryWait,
+				RetriesStatus:     statusRetries,
+				RetryStatusWait:   statusWait,
 				TotalResponseTime: time.Since(startTime),
 			}
 		case <-time.After(wait):
@@ -682,7 +773,17 @@ func (p *replayPoster) do(
 				time.Since(startTime).Round(time.Millisecond),
 				retryWait.Round(time.Millisecond), retries, strings.TrimSpace(string(body)))
 		}
+		// Stated the way the exhausted-429 message states it: the retries spent,
+		// the total time the wait cost, how much of it was sleeping. Only for
+		// a status the policy actually retries — a different failure after a
+		// retried one keeps its own message.
+		if statusRetries > 0 && p.statusRetryStatuses[resp.StatusCode] {
+			m.Error = fmt.Errorf("status %d after %d retries (%v elapsed, %v of it sleeping): %s",
+				resp.StatusCode, statusRetries, time.Since(startTime).Round(time.Millisecond),
+				statusWait.Round(time.Millisecond), strings.TrimSpace(string(body)))
+		}
 		m.Retries429, m.RetryWait = retries, retryWait
+		m.RetriesStatus, m.RetryStatusWait = statusRetries, statusWait
 		m.TotalResponseTime = time.Since(startTime)
 		return m
 	}
@@ -727,11 +828,13 @@ func (p *replayPoster) do(
 	// inventing one would put backoff into a statistic about tokens.
 	m.Retries429, m.RetryWait = retries, retryWait
 	m.TotalResponseTime += retryWait
+	m.RetriesStatus, m.RetryStatusWait = statusRetries, statusWait
+	m.TotalResponseTime += statusWait
 	// One classification point for every path out of here: the consumers know
 	// the error but not which deadline was set, and do() knows both.
 	m.Error = classifyRequestErr(ctx, m.Error, reqLimit, time.Since(startTime), gotResponse, &m)
 	if m.TimeToFirstToken > 0 {
-		m.TimeToFirstToken += retryWait
+		m.TimeToFirstToken += retryWait + statusWait
 	}
 	if m.Error == nil && strings.TrimSpace(m.Response) == "" && m.UsageData.OutputTokens.Count == 0 {
 		m.IsEmpty = true

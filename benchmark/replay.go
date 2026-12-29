@@ -578,6 +578,8 @@ func recordReplayRequest(
 			ThinkPauseMs:         metrics.ThinkPause.Milliseconds(),
 			Retries429:           metrics.Retries429,
 			RetryWaitMs:          metrics.RetryWait.Milliseconds(),
+			RetriesStatus:        metrics.RetriesStatus,
+			RetryStatusWaitMs:    metrics.RetryStatusWait.Milliseconds(),
 			ReadyMs:              unixMilliOrZero(metrics.ReadyAt),
 			SentMs:               unixMilliOrZero(metrics.SentAt),
 			SlotHot:              metrics.Slot.Hot,
@@ -640,6 +642,8 @@ func recordReplayRequest(
 	st.totalCompleted.Add(1)
 	st.totalRetries429.Add(int64(metrics.Retries429))
 	st.totalRetryWaitNs.Add(int64(metrics.RetryWait))
+	st.totalRetriesStatus.Add(int64(metrics.RetriesStatus))
+	st.totalRetryStatusWaitNs.Add(int64(metrics.RetryStatusWait))
 	if isErr {
 		st.totalErrors.Add(1)
 		st.errorKinds.add(errorKindOf(metrics.Error))

@@ -1119,6 +1119,7 @@ func runRouterReplayInstance(
 		poster.replayCharsPerToken = cfg.ReplayCharsPerToken
 		poster.replayTokenScale, poster.replayIDTokens, poster.replayModelFactors = cfg.replayScale.Scale, cfg.replayScale.IDTokens, cfg.replayScale.ModelFactors
 		poster.systemFirst = cfg.ReplaySystemFirst
+		poster.applyStatusRetry(cfg)
 		if cfg.Verify {
 			poster.uuidEnabled = true
 			poster.graphs = cfg.graphs

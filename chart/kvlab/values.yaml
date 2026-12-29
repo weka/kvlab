@@ -257,6 +257,26 @@ replay:
   # per second, not one per failed request. Set "" (or 0) for silence.
   printErrorsThreshold: "1s"
 
+  # ── Failure handling ─────────────────────────────────────────────────────
+  # Abort the run after this many request failures in a row (any success
+  # resets the counter). 0 (the default) means the BINARY default, 512 — pass a
+  # large number (e.g. 100000000) to effectively disable it and let a fleet
+  # outage pass. Note the abort still counts only requests that FAILED, so a
+  # run with --max-retries > 0 survives longer by the retries it does.
+  maxConsecutiveFailures: 0
+
+  # Wait out an UNAVAILABLE fleet instead of failing the request at once: the
+  # upstream status codes to re-send, comma-separated (503 = no healthy
+  # backend, and also the router's full-wait-queue and concurrency-cap answer),
+  # how many times to re-send, and how long to sleep between attempts. Empty
+  # and 0 (the defaults) leave the binary's defaults in force, which is the
+  # fast-abort behaviour: every non-2xx is recorded as an error. Set all three
+  # together, e.g. retryStatuses: "503", maxRetries: 60, retryDelay: 5s.
+  # 429 is NOT configurable here — it has its own always-on backoff budget.
+  retryStatuses: ""
+  maxRetries: 0
+  retryDelay: ""
+
   # Dry-run mode: simulate the replay's timing/rates offline (no real
   # requests) using synthetic cold/warm/output token rates.
   dryRun: false

@@ -407,6 +407,7 @@ func calibrateModel(ctx context.Context, cfg AutoBenchmarkConfig) (replaySizingR
 			return replaySizingResolution{}, err
 		}
 		p.systemFirst = cfg.ReplaySystemFirst
+		p.applyStatusRetry(cfg)
 		poster = p
 	}
 	start := time.Now()

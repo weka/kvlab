@@ -61,8 +61,13 @@ type runParamsRecord struct {
 	RequestTimeout    string  `json:"request_timeout,omitempty"`
 	TTFTTimeout       string  `json:"ttft_timeout,omitempty"`
 	StreamIdleTimeout string  `json:"stream_idle_timeout,omitempty"`
-	TotalRequests     int     `json:"total_requests,omitempty"`
-	MaxOutputTokens   int     `json:"max_output_tokens,omitempty"`
+	// Retry policy: a run that re-sent requests after a 5xx is not comparable
+	// with one that recorded each 5xx as an error, so it travels with the run.
+	RetryStatuses   []int  `json:"retry_statuses,omitempty"`
+	MaxRetries      int    `json:"max_retries,omitempty"`
+	RetryDelay      string `json:"retry_delay,omitempty"`
+	TotalRequests   int    `json:"total_requests,omitempty"`
+	MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
 
 	// Source of work: router replay, dataset replay, or synthetic.
 	RouterReplayFile      string  `json:"router_replay_file,omitempty"`
@@ -162,6 +167,11 @@ func buildRunParams(cfg AutoBenchmarkConfig, now time.Time) runParamsRecord {
 	}
 	if cfg.StreamIdleTimeout > 0 {
 		p.StreamIdleTimeout = cfg.StreamIdleTimeout.String()
+	}
+	if cfg.MaxRetries > 0 {
+		p.RetryStatuses = cfg.RetryStatuses
+		p.MaxRetries = cfg.MaxRetries
+		p.RetryDelay = cfg.RetryDelay.String()
 	}
 	return p
 }

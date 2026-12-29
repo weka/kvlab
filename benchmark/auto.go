@@ -46,6 +46,9 @@ type AutoBenchmarkConfig struct {
 	ErrorRateLimit            float64       // DEPRECATED: no-op, retained for flag compatibility (see MaxConsecutiveFailures)
 	MaxConsecutiveFailures    int           // abort after this many failures in a row (any success resets the counter); default 512
 	MaxTotalErrors            int           // abort after this many TOTAL errors (monotonic, not reset by success); 0 = disabled
+	RetryStatuses             []int         // --retry-statuses: upstream statuses to wait out and re-send; off unless MaxRetries > 0
+	MaxRetries                int           // --max-retries: how many times to re-send after a RetryStatuses answer; 0 = no retry (the default)
+	RetryDelay                time.Duration // --retry-delay: sleep between those attempts, jittered +/-20%
 	MinSeries                 int           // informational minimum (not used in algo), default 2
 	TTFTDegradationFactor     int           // TTFT multiplier above early cold-start baseline that disqualifies the heuristic entirely (default 4)
 	TTFTHitThreshold          float64       // fraction of cold-start baseline below which a request is classified as a cache hit (default 0.5 = 50%)
@@ -382,6 +385,10 @@ type requestDataRecord struct {
 	// and the time slept doing so. Included in response_time_ms and ttft_ms.
 	Retries429  int   `json:"retries_429,omitempty"`
 	RetryWaitMs int64 `json:"retry_wait_ms,omitempty"`
+	// RetriesStatus / RetryStatusWaitMs: the same for the unavailable-fleet
+	// policy (--retry-statuses / --max-retries).
+	RetriesStatus     int   `json:"retries_status,omitempty"`
+	RetryStatusWaitMs int64 `json:"retry_status_wait_ms,omitempty"`
 	// Turn is this request's 1-based position within its own instance, which
 	// RequestNum is not — that one counts the whole run. Carried because the
 	// summary locates a failure as series:turn:length, and without it that
@@ -1284,6 +1291,13 @@ type autoState struct {
 	totalRetries429  atomic.Int64
 	totalRetryWaitNs atomic.Int64
 
+	// Client-side unavailable-fleet retry (--retry-statuses / --max-retries):
+	// how many 5xx answers were waited out and re-sent, and the total time
+	// spent doing so. Independent of the 429 counters above so the 429 mean
+	// stays a 429 mean.
+	totalRetriesStatus     atomic.Int64
+	totalRetryStatusWaitNs atomic.Int64
+
 	// Unix-nano timestamp of last error printed via --print-errors-threshold.
 	// 0 means no error printed yet. Used to rate-limit error stderr output.
 	lastErrorPrintNs atomic.Int64
@@ -1469,23 +1483,25 @@ type autoBenchmarkResult struct {
 	// non-error, non-skipped request but NONE of them ever carried a usage
 	// object — see autoState.sawResponseEver/sawUsageEver and the
 	// openai_sglang warning in printAutoSummary.
-	noUsageObserved   bool
-	sglangTiers       sglangTierSnapshot
-	totalCompleted    int64
-	totalErrors       int64
-	skippedNoUsage    int64
-	lateSysDropped    int64 // --replay-drop-late-system: messages dropped
-	lateSysRequests   int64 // --replay-drop-late-system: requests affected
-	totalRetries429   int64
-	totalRetryWait    time.Duration
-	ttftP50           time.Duration
-	ttftP95           time.Duration
-	inputTokPerSec    float64
-	outputTokPerSec   float64
-	totalInputCold    int64 // input tokens from cold-start requests (had to prefill from scratch)
-	totalInputWarm    int64 // input tokens from warm requests (prefix was cached)
-	totalOutput       int64 // output tokens across all requests
-	totalCachedTokens int64 // server-reported cached prompt tokens
+	noUsageObserved      bool
+	sglangTiers          sglangTierSnapshot
+	totalCompleted       int64
+	totalErrors          int64
+	skippedNoUsage       int64
+	lateSysDropped       int64 // --replay-drop-late-system: messages dropped
+	lateSysRequests      int64 // --replay-drop-late-system: requests affected
+	totalRetries429      int64
+	totalRetryWait       time.Duration
+	totalRetriesStatus   int64
+	totalRetryStatusWait time.Duration
+	ttftP50              time.Duration
+	ttftP95              time.Duration
+	inputTokPerSec       float64
+	outputTokPerSec      float64
+	totalInputCold       int64 // input tokens from cold-start requests (had to prefill from scratch)
+	totalInputWarm       int64 // input tokens from warm requests (prefix was cached)
+	totalOutput          int64 // output tokens across all requests
+	totalCachedTokens    int64 // server-reported cached prompt tokens
 
 	// UUID validation (replay --verify only); all zero when the
 	// feature is off. See autoState's val* atomics for field meanings.
@@ -1545,32 +1561,34 @@ type displaySnapshot struct {
 	verifyGarbageMid     int64
 	// Volume conformity, replay mode (volume.go). Rendered whenever there
 	// is a target — a replay property, not a verify one.
-	volume            volumeTotals
-	retired           retireTotals
-	reqPerSec         float64
-	inputTokPerSec    float64
-	outputTokPerSec   float64
-	allTimePeakRPS    float64
-	allTimePeakConc   int
-	allTimePeakSeries int
-	ttftP50           time.Duration
-	ttftP95           time.Duration
-	ttftCutoff        time.Duration // degradation cutoff = earlyColdBaseline * factor
-	ttftDegradedCount int64         // requests disqualified by TTFT cutoff
-	totalCompleted    int64
-	totalErrors       int64
-	errorKinds        string // per-kind error counts, " (ttft=.. ..)" or ""
-	skippedNoUsage    int64  // replay requests skipped for lack of captured usage
-	totalRetries429   int64
-	totalRetryWait    time.Duration
-	elapsed           time.Duration
-	cacheWarning      bool
-	bothDone          bool
-	termReason        string // non-empty when model benchmark has finished
-	gateActive        int
-	gateColdWaiting   int
-	gateNormalWait    int
-	gateHotActive     int // active slots in the hot-pool gate (non-zero only with hot-series-concurrency)
+	volume               volumeTotals
+	retired              retireTotals
+	reqPerSec            float64
+	inputTokPerSec       float64
+	outputTokPerSec      float64
+	allTimePeakRPS       float64
+	allTimePeakConc      int
+	allTimePeakSeries    int
+	ttftP50              time.Duration
+	ttftP95              time.Duration
+	ttftCutoff           time.Duration // degradation cutoff = earlyColdBaseline * factor
+	ttftDegradedCount    int64         // requests disqualified by TTFT cutoff
+	totalCompleted       int64
+	totalErrors          int64
+	errorKinds           string // per-kind error counts, " (ttft=.. ..)" or ""
+	skippedNoUsage       int64  // replay requests skipped for lack of captured usage
+	totalRetries429      int64
+	totalRetryWait       time.Duration
+	totalRetriesStatus   int64
+	totalRetryStatusWait time.Duration
+	elapsed              time.Duration
+	cacheWarning         bool
+	bothDone             bool
+	termReason           string // non-empty when model benchmark has finished
+	gateActive           int
+	gateColdWaiting      int
+	gateNormalWait       int
+	gateHotActive        int // active slots in the hot-pool gate (non-zero only with hot-series-concurrency)
 	// gateDispatched is requests whose HTTP exchange is actually open. gateActive
 	// counts gate slots, which are held from before the body is built until after
 	// the response is consumed, so the difference is the client's own prep and
@@ -1730,6 +1748,15 @@ func printAutoSummary(res autoBenchmarkResult, cfg AutoBenchmarkConfig) {
 		mean := res.totalRetryWait / time.Duration(res.totalRetries429)
 		fmt.Printf(" 429 backoff        : %d retries, %s total wait (mean %s/retry)\n",
 			res.totalRetries429, formatDur(res.totalRetryWait), formatDur(mean))
+	}
+	if res.totalRetriesStatus > 0 {
+		// Same shape for the unavailable-fleet policy (--retry-statuses /
+		// --max-retries): 5xx answers waited out and re-sent, and the client
+		// time that cost. Errors count only the ones that outlasted
+		// --max-retries.
+		mean := res.totalRetryStatusWait / time.Duration(res.totalRetriesStatus)
+		fmt.Printf(" 5xx backoff        : %d retries, %s total wait (mean %s/retry)\n",
+			res.totalRetriesStatus, formatDur(res.totalRetryStatusWait), formatDur(mean))
 	}
 	if cfg.Verify {
 		fmt.Println(strings.Repeat("-", 62))
@@ -2185,6 +2212,8 @@ func runSingleModelBenchmark(
 		errors := st.totalErrors.Load()
 		retries429 := st.totalRetries429.Load()
 		retryWait := time.Duration(st.totalRetryWaitNs.Load())
+		retriesStatus := st.totalRetriesStatus.Load()
+		retryStatusWait := time.Duration(st.totalRetryStatusWaitNs.Load())
 
 		// Use CacheWindowSize for both cache and throughput so all displayed
 		// metrics reflect the same recent-request window.
@@ -2232,6 +2261,8 @@ func runSingleModelBenchmark(
 			skippedNoUsage:       st.skippedNoUsage.Load(),
 			totalRetries429:      retries429,
 			totalRetryWait:       retryWait,
+			totalRetriesStatus:   retriesStatus,
+			totalRetryStatusWait: retryStatusWait,
 			elapsed:              time.Since(startTime),
 			cacheWarning:         cacheWarning,
 			bothDone:             seriesDone,
@@ -2412,6 +2443,7 @@ func runSingleModelBenchmark(
 			pp.replayTokenScale, pp.replayIDTokens, pp.replayModelFactors = cfg.replayScale.Scale, cfg.replayScale.IDTokens, cfg.replayScale.ModelFactors
 			pp.systemFirst = cfg.ReplaySystemFirst
 			pp.forceVolume = cfg.forceVolume()
+			pp.applyStatusRetry(cfg)
 			if cfg.Verify {
 				pp.uuidEnabled = true
 				pp.graphs = cfg.graphs
@@ -3032,6 +3064,8 @@ func runSingleModelBenchmark(
 	res.lateSysRequests = st.lateSystemRequests.Load()
 	res.totalRetries429 = st.totalRetries429.Load()
 	res.totalRetryWait = time.Duration(st.totalRetryWaitNs.Load())
+	res.totalRetriesStatus = st.totalRetriesStatus.Load()
+	res.totalRetryStatusWait = time.Duration(st.totalRetryStatusWaitNs.Load())
 	res.ttftP50 = tm.ttftP50
 	res.ttftP95 = tm.ttftP95
 	tt := st.stream.TokenTotals()

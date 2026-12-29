@@ -92,6 +92,13 @@ type RequestMetrics struct {
 	// number; TotalResponseTime INCLUDES RetryWait, because that is how long
 	// the caller really waited.
 	Retries429 int
+	// RetriesStatus / RetryStatusWait are the same for the unavailable-fleet
+	// policy (--retry-statuses / --max-retries): how many upstream 5xx answers
+	// this request waited out and re-sent, and how long that took (the failed
+	// attempts plus their sleeps). Folded into TotalResponseTime and TTFT the
+	// same way RetryWait is.
+	RetriesStatus   int
+	RetryStatusWait time.Duration
 	// Volume conformity operands (replay only; see volume.go). OutputTarget
 	// is the max_tokens this request carried on the wire — the captured
 	// output budget. CapturedInputTokens / CapturedInputBytes are the

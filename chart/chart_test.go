@@ -657,6 +657,9 @@ func TestRenderedArgvHasNoBrokenContinuations(t *testing.T) {
 		{"verify off", []string{"--set", "verify.enabled=false"}},
 		{"verify with overrides", []string{
 			"--set", "verify.forceEos=true", "--set", "verify.continueOnContamination=true"}},
+		{"retry knobs all set", []string{
+			"--set", "replay.maxConsecutiveFailures=100000000", "--set", "replay.retryStatuses=503",
+			"--set", "replay.maxRetries=60", "--set", "replay.retryDelay=5s"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := strings.Split(render(t, tc.args...), "\n")
@@ -671,6 +674,35 @@ func TestRenderedArgvHasNoBrokenContinuations(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRetryKnobsRenderOnlyWhenSet: the unavailable-fleet retry knobs and the
+// consecutive-failure ceiling are opt-in, so the default render must emit none
+// of them (an unset value keeps the binary's fast-abort behaviour), and the
+// rendered values must carry the operator's numbers and reach the argv tail.
+func TestRetryKnobsRenderOnlyWhenSet(t *testing.T) {
+	defaults := render(t)
+	for _, f := range []string{"--max-consecutive-failures", "--retry-statuses", "--max-retries", "--retry-delay"} {
+		if strings.Contains(defaults, f) {
+			t.Errorf("%s renders with no value set; the default run must keep the binary's fast-abort behaviour", f)
+		}
+	}
+
+	out := render(t, "--set", "replay.maxConsecutiveFailures=100000000",
+		"--set", "replay.retryStatuses=503",
+		"--set", "replay.maxRetries=60",
+		"--set", "replay.retryDelay=5s")
+	for _, want := range []string{
+		"--max-consecutive-failures=100000000",
+		"--retry-statuses=\"503\"",
+		"--max-retries=60",
+		"--retry-delay=5s",
+		"--save-request-data=",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered argv is missing %q", want)
+		}
 	}
 }
 

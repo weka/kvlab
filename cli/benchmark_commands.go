@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -87,6 +88,41 @@ func parseSeriesRange(s string) (map[int]bool, error) {
 		result[i] = true
 	}
 	return result, nil
+}
+
+// parseRetryStatuses parses --retry-statuses: a comma-separated list of HTTP
+// status codes, validated against what the retry path can actually honour. 429
+// is rejected because it already has its own backoff budget (the retry loop
+// checks it first, and mixing the two policies would make either one's budget
+// read the other's waits). 404 is rejected because the client uses it to
+// detect the endpoint's path form and fall back to /v1. 4xx generally is the
+// caller's fault and retrying it would only hide a real error, so the list is
+// restricted to 5xx.
+func parseRetryStatuses(s string) ([]int, error) {
+	var out []int
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		code, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not a status code", part)
+		}
+		switch {
+		case code == http.StatusTooManyRequests:
+			return nil, fmt.Errorf("429 is not configurable here — it is retried by the 429 backoff budget, which is always on")
+		case code == http.StatusNotFound:
+			return nil, fmt.Errorf("404 is not retriable — the client uses it to detect the endpoint's path form")
+		case code < 500 || code > 599:
+			return nil, fmt.Errorf("%d is not a 5xx status; only 5xx can be retried", code)
+		}
+		out = append(out, code)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no status codes given")
+	}
+	return out, nil
 }
 
 // BenchmarkAutoCommand implements the benchmark auto subcommand
@@ -212,26 +248,29 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 	}
 
 	cfg := benchmark.AutoBenchmarkConfig{
-		Models:                        models,
-		Timeout:                       timeout,
-		MaxSeries:                     maxSeries,
-		StartSeries:                   startSeries,
-		MaxConcurrency:                c.MaxConcurrency,
-		CacheTarget:                   c.CacheTarget,
-		CacheWindowSize:               c.CacheWindowSize,
-		TTFTDegradationFactor:         c.TTFTDegradationFactor,
-		TTFTHitThreshold:              c.TTFTHitThreshold,
-		Concurrency:                   c.Concurrency,
-		VerboseCache:                  c.VerboseCache,
-		PrintResponses:                c.PrintResponses,
-		SaveRequestDataDir:            c.SaveRequestData,
-		Timeline:                      c.Timeline,
-		LivePort:                      c.LivePort,
-		LiveBind:                      c.LiveBind,
-		LiveMaxRequests:               c.LiveMaxRequests,
-		ErrorRateLimit:                c.ErrorRateLimit,
-		MaxConsecutiveFailures:        c.MaxConsecutiveFailures,
-		MaxTotalErrors:                c.MaxTotalErrors,
+		Models:                 models,
+		Timeout:                timeout,
+		MaxSeries:              maxSeries,
+		StartSeries:            startSeries,
+		MaxConcurrency:         c.MaxConcurrency,
+		CacheTarget:            c.CacheTarget,
+		CacheWindowSize:        c.CacheWindowSize,
+		TTFTDegradationFactor:  c.TTFTDegradationFactor,
+		TTFTHitThreshold:       c.TTFTHitThreshold,
+		Concurrency:            c.Concurrency,
+		VerboseCache:           c.VerboseCache,
+		PrintResponses:         c.PrintResponses,
+		SaveRequestDataDir:     c.SaveRequestData,
+		Timeline:               c.Timeline,
+		LivePort:               c.LivePort,
+		LiveBind:               c.LiveBind,
+		LiveMaxRequests:        c.LiveMaxRequests,
+		ErrorRateLimit:         c.ErrorRateLimit,
+		MaxConsecutiveFailures: c.MaxConsecutiveFailures,
+		MaxTotalErrors:         c.MaxTotalErrors,
+		// RetryStatuses / MaxRetries / RetryDelay are parsed from the string
+		// flags below, after the cfg literal is built.
+
 		Total:                         c.Total,
 		Tokens:                        c.Tokens,
 		HotSeriesConcurrency:          c.HotSeriesConcurrency,
@@ -400,6 +439,25 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 			return fmt.Errorf("invalid --print-errors-threshold: %w", err)
 		}
 		cfg.PrintErrorsThreshold = d
+	}
+
+	if c.RetryStatuses != "" {
+		statuses, err := parseRetryStatuses(c.RetryStatuses)
+		if err != nil {
+			return fmt.Errorf("invalid --retry-statuses: %w", err)
+		}
+		cfg.RetryStatuses = statuses
+	}
+	if c.MaxRetries < 0 {
+		return fmt.Errorf("--max-retries must not be negative, got %d", c.MaxRetries)
+	}
+	cfg.MaxRetries = c.MaxRetries
+	if c.RetryDelay != "" {
+		d, err := time.ParseDuration(c.RetryDelay)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid --retry-delay %q: must be a positive duration", c.RetryDelay)
+		}
+		cfg.RetryDelay = d
 	}
 
 	if c.DryRun {

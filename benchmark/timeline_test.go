@@ -33,7 +33,7 @@ func goldenKV() *llm.KVDetails {
 // Golden numbers: prefill 2000ms splits 20/16/64 of 100 tokens; kv_fetch joins
 // the external share; the 500ms the engine did not see is unattributed wait.
 func TestTimelineSegmentsEngineTimings(t *testing.T) {
-	segs, trunc := timelineSegments(0, 0, 8500, 3000, false, goldenKV())
+	segs, trunc := timelineSegments(0, 0, 8500, 3000, false, goldenKV(), 0)
 	if trunc {
 		t.Error("unexpected truncation")
 	}
@@ -77,7 +77,7 @@ func TestTimelineSegmentsEngineTimings(t *testing.T) {
 }
 
 func TestTimelineSegmentsScaleWhenEngineExceedsClient(t *testing.T) {
-	segs, trunc := timelineSegments(0, 0, 4000, 1000, false, goldenKV()) // engine phases sum to 8000
+	segs, trunc := timelineSegments(0, 0, 4000, 1000, false, goldenKV(), 0) // engine phases sum to 8000
 	if !trunc {
 		t.Error("expected the truncated flag")
 	}
@@ -98,7 +98,7 @@ func TestTimelineSegmentsExternalFromKVFetchWithoutTokens(t *testing.T) {
 		Sources: &llm.TokenSources{Computed: 100},
 		Timings: &llm.RequestTimings{KVFetch: 0.2, Prefill: 1, Decode: 1},
 	}
-	m := segMap(mustSegs(timelineSegments(0, 0, 2200, 0, false, kv)))
+	m := segMap(mustSegs(timelineSegments(0, 0, 2200, 0, false, kv, 0)))
 	if !near(m[segPrefillExt], 200) || !near(m[segPrefillCompute], 1000) {
 		t.Errorf("segments = %v", m)
 	}
@@ -110,7 +110,7 @@ func mustSegs(s []tlSeg, _ bool) []tlSeg { return s }
 // span, split by tokens.
 func TestTimelineSegmentsSourcesWithoutTimings(t *testing.T) {
 	kv := &llm.KVDetails{Sources: &llm.TokenSources{GPU: 600, Host: 300, External: 100, Computed: 200}}
-	m := segMap(mustSegs(timelineSegments(0, 0, 5000, 1200, false, kv)))
+	m := segMap(mustSegs(timelineSegments(0, 0, 5000, 1200, false, kv, 0)))
 	if !near(m[segPrefillGPU], 600) || !near(m[segPrefillHost], 300) || !near(m[segPrefillExt], 100) || !near(m[segPrefillCompute], 200) {
 		t.Errorf("prefill split = %v", m)
 	}
@@ -122,25 +122,25 @@ func TestTimelineSegmentsSourcesWithoutTimings(t *testing.T) {
 // No engine details at all: start, first token, end -> one unknown prefill
 // colour then decode.
 func TestTimelineSegmentsClientOnlyFallback(t *testing.T) {
-	segs, _ := timelineSegments(0, 0, 5000, 1200, false, nil)
+	segs, _ := timelineSegments(0, 0, 5000, 1200, false, nil, 0)
 	if len(segs) != 2 || segs[0] != (tlSeg{segPrefillUnknown, 1200}) || segs[1] != (tlSeg{segDecode, 3800}) {
 		t.Errorf("segs = %+v", segs)
 	}
 	// TTFT missing or beyond e2e: the whole bar is prefill.
 	for _, ttft := range []float64{0, 9000} {
-		segs, _ = timelineSegments(0, 0, 5000, ttft, false, nil)
+		segs, _ = timelineSegments(0, 0, 5000, ttft, false, nil, 0)
 		if len(segs) != 1 || segs[0] != (tlSeg{segPrefillUnknown, 5000}) {
 			t.Errorf("ttft=%v segs = %+v", ttft, segs)
 		}
 	}
-	if segs, _ = timelineSegments(0, 0, 700, 100, true, goldenKV()); len(segs) != 1 || segs[0].kind != segError {
+	if segs, _ = timelineSegments(0, 0, 700, 100, true, goldenKV(), 0); len(segs) != 1 || segs[0].kind != segError {
 		t.Errorf("error request segs = %+v", segs)
 	}
 }
 
 func TestTimelineSegmentsZeroSources(t *testing.T) {
 	kv := &llm.KVDetails{Sources: &llm.TokenSources{}, Timings: &llm.RequestTimings{Prefill: 1, KVFetch: 0.5, Decode: 1}}
-	m := segMap(mustSegs(timelineSegments(0, 0, 2500, 0, false, kv)))
+	m := segMap(mustSegs(timelineSegments(0, 0, 2500, 0, false, kv, 0)))
 	if !near(m[segPrefillUnknown], 1500) {
 		t.Errorf("segments = %v", m)
 	}
@@ -362,7 +362,7 @@ func TestRequestDataSlotRoundTrip(t *testing.T) {
 // Client wait (eligible but unsent) leads the bar and is not part of e2e; engine
 // queue waits and the unattributed gap follow, each in its own kind.
 func TestTimelineSegmentsWaitsSeparated(t *testing.T) {
-	segs, _ := timelineSegments(1200, 0, 8500, 3000, false, goldenKV())
+	segs, _ := timelineSegments(1200, 0, 8500, 3000, false, goldenKV(), 0)
 	want := []int{segWaitClient, segWaitOther, segWaitKV, segUnattributed, segPrefillCompute, segPrefillExt, segPrefillGPU, segPreempted, segDecode}
 	if len(segs) != len(want) {
 		t.Fatalf("segs = %+v", segs)
@@ -383,16 +383,16 @@ func TestTimelineSegmentsWaitsSeparated(t *testing.T) {
 		t.Errorf("sum = %.1f, want 9700", total)
 	}
 	// No gate wait: no client segment at all.
-	if segs, _ = timelineSegments(0, 0, 8500, 3000, false, goldenKV()); segs[0].kind == segWaitClient {
+	if segs, _ = timelineSegments(0, 0, 8500, 3000, false, goldenKV(), 0); segs[0].kind == segWaitClient {
 		t.Error("client wait segment drawn for a request that did not wait")
 	}
 	// Without engine timings the client wait still leads, before the unknown prefill.
-	segs, _ = timelineSegments(300, 0, 5000, 1200, false, nil)
+	segs, _ = timelineSegments(300, 0, 5000, 1200, false, nil, 0)
 	if len(segs) != 3 || segs[0] != (tlSeg{segWaitClient, 300}) || segs[1].kind != segPrefillUnknown {
 		t.Errorf("client-only segs = %+v", segs)
 	}
 	// Engine phases exceeding the client e2e never make the unattributed gap negative.
-	for _, s := range mustSegs(timelineSegments(0, 0, 4000, 1000, false, goldenKV())) {
+	for _, s := range mustSegs(timelineSegments(0, 0, 4000, 1000, false, goldenKV(), 0)) {
 		if s.ms < 0 {
 			t.Errorf("negative segment %+v", s)
 		}
@@ -509,7 +509,7 @@ func TestTimelineCarriesThinkPause(t *testing.T) {
 // taken out of the unattributed gap rather than inflating it.
 func TestTimelineSegments429Backoff(t *testing.T) {
 	// e2e 9700 = 1200 backoff + 8500 engine-side; client waited 300 for a slot first.
-	segs, _ := timelineSegments(300, 1200, 9700, 4200, false, goldenKV())
+	segs, _ := timelineSegments(300, 1200, 9700, 4200, false, goldenKV(), 0)
 	if segs[0] != (tlSeg{segWaitClient, 300}) || segs[1] != (tlSeg{segRetry429, 1200}) || segs[2].kind != segWaitOther {
 		t.Fatalf("segs = %+v", segs)
 	}
@@ -525,12 +525,12 @@ func TestTimelineSegments429Backoff(t *testing.T) {
 		t.Errorf("sum = %.1f, want 10000", total)
 	}
 	// Without engine timings the backoff is carved out of the first-token span.
-	segs, _ = timelineSegments(0, 1000, 5000, 3000, false, nil)
+	segs, _ = timelineSegments(0, 1000, 5000, 3000, false, nil, 0)
 	if segs[0] != (tlSeg{segRetry429, 1000}) || segs[1] != (tlSeg{segPrefillUnknown, 2000}) {
 		t.Errorf("client-only segs = %+v", segs)
 	}
 	// Backoff larger than e2e is clamped, never negative time.
-	for _, s := range mustSegs(timelineSegments(0, 99999, 500, 100, false, nil)) {
+	for _, s := range mustSegs(timelineSegments(0, 99999, 500, 100, false, nil, 0)) {
 		if s.ms < 0 {
 			t.Errorf("negative segment %+v", s)
 		}
