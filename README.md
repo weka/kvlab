@@ -156,8 +156,7 @@ numbers.
 
 **Performance mode**, `--verify=false`, checks nothing and turns `ignore_eos` on, so
 every reply runs to its full output budget and output volume is deterministic.
-Prompts are the same in both modes. A dataset replay (`--from-dataset`) has no known
-answers, so nothing is checked there.
+Prompts are the same in both modes.
 
 Helm: `verify.enabled` (true), `verify.continueOnContamination`, `verify.forceEos`.
 

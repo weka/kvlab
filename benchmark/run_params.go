@@ -69,13 +69,12 @@ type runParamsRecord struct {
 	TotalRequests   int    `json:"total_requests,omitempty"`
 	MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
 
-	// Source of work: router replay, dataset replay, or synthetic.
+	// Source of work: router replay or synthetic.
 	RouterReplayFile      string  `json:"router_replay_file,omitempty"`
 	RouterReplayRoles     string  `json:"router_replay_roles,omitempty"`
 	ReplayOutputRatio     float64 `json:"replay_output_ratio,omitempty"`
 	ReplayMinOutputTokens int     `json:"replay_min_output_tokens,omitempty"`
 	ForceOutputVolume     bool    `json:"force_output_volume,omitempty"`
-	FromDataset           string  `json:"from_dataset,omitempty"`
 	ReplaySeries          int     `json:"replay_series,omitempty"`
 	// Seed reproduces a run's prompts on the same model; the replay content
 	// scale, calibrated from it, keeps their sizes on another
@@ -131,7 +130,6 @@ func buildRunParams(cfg AutoBenchmarkConfig, now time.Time) runParamsRecord {
 		ReplayOutputRatio:     cfg.ReplayOutputRatio,
 		ReplayMinOutputTokens: cfg.ReplayMinOutputTokens,
 		ForceOutputVolume:     cfg.forceVolume(),
-		FromDataset:           cfg.FromDataset,
 		ReplaySeries:          cfg.ReplaySeries,
 
 		Seed:                   cfg.Seed,
@@ -168,9 +166,7 @@ func buildRunParams(cfg AutoBenchmarkConfig, now time.Time) runParamsRecord {
 	if cfg.StreamIdleTimeout > 0 {
 		p.StreamIdleTimeout = cfg.StreamIdleTimeout.String()
 	}
-	if cfg.MaxRetries > 0 && cfg.FromDataset == "" {
-		// The dataset path goes through llm.Chat and has no status retry, so
-		// recording the policy there would describe a run that did not apply it.
+	if cfg.MaxRetries > 0 {
 		p.RetryStatuses = cfg.RetryStatuses
 		p.MaxRetries = cfg.MaxRetries
 		p.RetryDelay = cfg.RetryDelay.String()
@@ -238,8 +234,6 @@ func (p runParamsRecord) summaryLine() string {
 		if p.ReplayTokenScale > 0 {
 			parts = append(parts, fmt.Sprintf("replay-token-scale=%.4f (%s)", p.ReplayTokenScale, p.ReplayTokenScaleSource))
 		}
-	} else if p.FromDataset != "" {
-		parts = append(parts, "dataset="+p.FromDataset)
 	}
 	if p.DryRun {
 		parts = append(parts, "dry-run")

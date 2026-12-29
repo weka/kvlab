@@ -114,8 +114,7 @@ type RequestMetrics struct {
 	// (reasoning_content or reasoning), so history can send it back the same.
 	ReasoningKey string
 
-	// UUID validation (--verify only). All nil/zero when it is off, and in a
-	// dataset replay, which has no answers to check.
+	// UUID validation (--verify only). All nil/zero when it is off.
 	ConvIdx       int      // seriesNum-1
 	ExpectedUUIDs []string // the ids due, in answer order (graphScore)
 	UUIDFound     []bool   // parallel to ExpectedUUIDs: whether each is where it is due

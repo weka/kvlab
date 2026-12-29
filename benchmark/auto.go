@@ -24,7 +24,7 @@ import (
 )
 
 // hotGateFanoutMultiplier scales the hot gate so router-replay sub-agent fan-out
-// doesn't block hot sessions. For synthetic/hermes (linear streams) only H slots
+// doesn't block hot sessions. For synthetic (linear streams) only H slots
 // are ever used — the multiplier is harmless headroom.
 const hotGateFanoutMultiplier = 8
 
@@ -78,12 +78,7 @@ type AutoBenchmarkConfig struct {
 	// which keeps the working set fixed. Requires Step.
 	ExhaustSessions bool
 
-	// Dataset-replay mode. When FromDataset != "", each series replays one
-	// conversation from the dataset instead of generated sessions. The
-	// synthetic --step / --shared-prefix-per-series knobs are ignored in this
-	// mode.
-	FromDataset  string // short name, e.g. "hermes-lambda"
-	ReplaySeries int    // number of conversations to replay (0 = whole dataset)
+	ReplaySeries int // cap on the number of sessions replayed (0 = no cap)
 	// ReplayMaxRequestsPerSession truncates each replayed session to its first
 	// N requests in capture order (0 = off). A capture's sessions are wildly
 	// uneven, so a run over one spends most of its time on a handful of them;
@@ -174,16 +169,6 @@ type AutoBenchmarkConfig struct {
 	NoStream        bool
 	ReplayNoStamp   bool // when true, skip the per-run <ignore>RUN_GUID</ignore> prefix injection (default is to stamp so each run starts with a pristine server prefix cache while still permitting within-run cross-series cache hits)
 	AbortOnCollapse bool // when true, abort if windowed cache hit rate < 50% for 2 minutes (legacy collapse detector, off by default — fires spuriously on legitimate low-reuse workloads)
-	// ReplayStopAtLowConcurrency terminates the run when the queue is drained
-	// AND active worker count < desired concurrency — a long-tail cutoff so
-	// throughput numbers reflect steady-state behavior rather than the slow
-	// tail of 1-2 surviving long conversations.
-	//
-	// Note: activeReplayWorkers includes hot-pool workers, so the cutoff is
-	// slightly conservative when --hot-series-concurrency > 0 — the target
-	// remains the normal budget C (--concurrency).
-	ReplayStopAtLowConcurrency bool
-
 	// ReplayAllowUnderfill lets a real-time run CONTINUE after the corpus runs
 	// out and admitted slots can no longer be filled. Off by default, so the run
 	// aborts.
@@ -268,29 +253,19 @@ type AutoBenchmarkConfig struct {
 	dumper                  *requestDumper
 
 	// RunID is populated internally by RunAutoBenchmark at the start of each
-	// run. It's the stamp put into every conversation's system prompt
-	// (when ReplayNoStamp is false). Per-run scope — conversations that share
-	// a system prompt (e.g. hermes has only ~6 unique system prompts) will
-	// hit the server cache for that shared prefix within a single run.
+	// run. It's the stamp put into every replay session's system prompt
+	// (when ReplayNoStamp is false). Per-run scope — sessions that share a
+	// system prompt hit the server cache for that shared prefix within a
+	// single run.
 	RunID string
-
-	// replayConversations is the preloaded dataset, populated once by
-	// RunAutoBenchmark before any per-model goroutine spawns. Every model's
-	// runSingleModelBenchmark builds its own replayQueue from this slice —
-	// the slice is read-only after load so aliasing is safe. Loading once
-	// here avoids hitting the parquet reader N times in parallel (which
-	// serializes behind arrow-go's file handle and starves models 2..N of
-	// startup progress).
-	replayConversations []Conversation
 
 	// liveArm is this model's slice of the live timeline server; nil when
 	// --live-port is off. Every live hook is nil-safe.
 	liveArm *liveArm
 
-	// Tree-aware router replay. When set, instead of generated sessions
-	// or hermes-style flat conversations, the benchmark replays a tree of
-	// CLI sessions captured by the router (see `kvlab router
-	// replay-prepare`). Each series = one session; within a session,
+	// Tree-aware router replay. When set, instead of generated sessions the
+	// benchmark replays a tree of CLI sessions captured by the router (see
+	// `kvlab router replay-prepare`). Each series = one session; within a session,
 	// sub-agents fan out concurrently and honor parent->child sequencing.
 	//
 	// The replay file is JSONL (replay-v3): line 1 is a header carrying
@@ -1173,16 +1148,15 @@ func (st *autoState) errorAbortEarned(cfg AutoBenchmarkConfig) bool {
 type autoTermReason int
 
 const (
-	termReasonCollapse             autoTermReason = iota // cache hit < 50% sustained for 1 minute
-	termReasonError                                      // error rate exceeded
-	termReasonSignal                                     // SIGINT/SIGTERM
-	termReasonTimeout                                    // context deadline
-	termReasonMaxSeries                                  // safety cap hit
-	termReasonTotal                                      // total requests reached
-	termReasonReplayDone                                 // replay queue drained, all series done
-	termReasonReplayLowConcurrency                       // replay queue drained and active workers fell below target concurrency
-	termReasonReplayUnderfilled                          // the corpus ran out, so admitted slots could not be filled
-	termReasonContamination                              // --verify found a leaked marker and the run did not opt out of stopping
+	termReasonCollapse          autoTermReason = iota // cache hit < 50% sustained for 1 minute
+	termReasonError                                   // error rate exceeded
+	termReasonSignal                                  // SIGINT/SIGTERM
+	termReasonTimeout                                 // context deadline
+	termReasonMaxSeries                               // safety cap hit
+	termReasonTotal                                   // total requests reached
+	termReasonReplayDone                              // the session corpus drained and every series finished
+	termReasonReplayUnderfilled                       // the corpus ran out, so admitted slots could not be filled
+	termReasonContamination                           // --verify found a leaked marker and the run did not opt out of stopping
 )
 
 func (r autoTermReason) String() string {
@@ -1200,11 +1174,9 @@ func (r autoTermReason) String() string {
 	case termReasonTotal:
 		return "Total completed requests reached"
 	case termReasonReplayDone:
-		return "Replay dataset fully processed"
+		return "Replay corpus fully processed"
 	case termReasonReplayUnderfilled:
 		return "Corpus exhausted: admitted slots could not be filled, so offered load had fallen below the governor's session count"
-	case termReasonReplayLowConcurrency:
-		return "Replay stopped: active workers fell below target concurrency"
 	case termReasonContamination:
 		return "Cross-contamination detected (--verify); stopped so the evidence stays fresh"
 	}
@@ -1302,8 +1274,8 @@ type autoState struct {
 	// 0 means no error printed yet. Used to rate-limit error stderr output.
 	lastErrorPrintNs atomic.Int64
 
-	// Replay-mode: number of conversations fully walked (one increment per
-	// completed Conversation, regardless of turn count).
+	// Router-replay sessions that have ended (one increment per session,
+	// regardless of its turn count).
 	seriesReplayCompleted atomic.Int64
 	// sessionsStarted numbers router-replay sessions as they start (their
 	// SessionRun); its value is how many have started.
@@ -1316,22 +1288,17 @@ type autoState struct {
 	// which spuriously fired on low overall error counts.
 	consecutiveFailures atomic.Int64
 
-	// Dataset-replay queue (nil in the other modes). Set once at startup and read
-	// by updateSnap; the queue itself has its own mutex for Pull/Remaining.
-	replay *replayQueue
-
 	// Tree-aware router-replay stream (nil unless --router-replay-file).
-	// Mutually exclusive with replay above. Producer is a goroutine
-	// reading replay-v2 JSONL lines into a small bounded channel; series
-	// workers Pull() from it. Backpressure → producer reads ahead by at
-	// most chan_capacity sessions.
+	// Producer is a goroutine reading replay-v2 JSONL lines into a small
+	// bounded channel; series workers Pull() from it. Backpressure → producer
+	// reads ahead by at most chan_capacity sessions.
 	routerReplay *routerReplayStream
 
 	// Count of replay-mode worker goroutines currently alive. Bumped at spawn,
-	// decremented when the worker exits (queue drained or context cancel).
+	// decremented when the worker exits (corpus drained or context cancel).
 	// Shown in the live one-liner as active=N so the user can see that
 	// effective concurrency has dropped below st.series once workers started
-	// running out of conversations to pull.
+	// running out of sessions to pull.
 	activeReplayWorkers atomic.Int64
 
 	// Slots retired by --ttft-retire (a session ended while TTFT was above the
@@ -1600,9 +1567,9 @@ type displaySnapshot struct {
 	totalOutput    int64 // total output tokens
 
 	// Replay-mode progress (replayTotal > 0 enables the replay panel in render)
-	replayTotal     int     // total conversations queued (fixed at start)
-	replayCompleted int64   // conversations fully walked
-	replayRemaining int     // still-queued conversations
+	replayTotal     int     // sessions in the corpus (fixed at start)
+	replayCompleted int64   // sessions that have ended
+	replayRemaining int     // sessions not yet pulled from the corpus
 	replayActive    int64   // worker goroutines still alive (effective concurrency cap)
 	seriesRetired   int64   // ended sessions not replaced (--ttft-retire)
 	sessionsStarted int64   // router replay: sessions started so far (0 in the fixed-pool modes)
@@ -1931,8 +1898,8 @@ func seriesTok(snap *displaySnapshot) string {
 // renderModelOneLiner returns a compact one-line status for non-TTY multi-model display.
 func renderModelOneLiner(snap *displaySnapshot) string {
 	ttftStr := formatDur(snap.ttftP50)
-	// Replay progress is prefixed when a replay queue is active, so the user
-	// always sees how much of the dataset is left regardless of --total caps.
+	// Replay progress is prefixed when a replay is active, so the user always
+	// sees how much of the corpus is left regardless of --total caps.
 	replayPrefix := ""
 	if snap.replayTotal > 0 || snap.sessionsStarted > 0 {
 		replayPrefix = fmt.Sprintf("replay=%d/%d(queue=%d,active=%d) ",
@@ -2284,17 +2251,6 @@ func runSingleModelBenchmark(
 		snap.gateNormalWait = gateNormalWait
 		snap.gateHotActive = gateHotActive
 		snap.gateDispatched = gateDispatched
-		if st.replay != nil {
-			snap.replayTotal = st.replay.Total()
-			snap.replayCompleted = st.seriesReplayCompleted.Load()
-			snap.replayRemaining = st.replay.Remaining()
-			snap.replayActive = st.activeReplayWorkers.Load()
-			snap.seriesRetired = st.seriesRetired.Load()
-			if st.decode != nil {
-				snap.decodeOn = true
-				snap.decodeRate, _ = st.decode.rate(time.Now())
-			}
-		}
 		if st.routerReplay != nil {
 			snap.replayTotal = st.routerReplay.Total()
 			snap.sessionsStarted = st.sessionsStarted.Load()
@@ -2379,9 +2335,7 @@ func runSingleModelBenchmark(
 	// Dead-series capture rides on the request dump (any mode keeps the
 	// garbage exchanges it builds on) and covers the router-replay poster,
 	// the one path that carries the bytes and the instance history.
-	if cfg.FromDataset == "" {
-		st.repro = newReproCapture(cfg.dumper, cfg.Model, cfg.ReproMax, cfg.ReproCapture)
-	}
+	st.repro = newReproCapture(cfg.dumper, cfg.Model, cfg.ReproMax, cfg.ReproCapture)
 	if sampler := startVLLMMetricsSampler(benchCtx, cfg.Model, cfg.VLLMMetricsURLs, st.datasetTracker, rdw); sampler != nil {
 		// stop() is deferred after rdw's close, so it runs first (LIFO) and
 		// waits for the goroutine — no sample write can race the file close.
@@ -2457,36 +2411,20 @@ func runSingleModelBenchmark(
 		}
 	}
 
-	// Replay-mode: use the preloaded dataset from cfg (populated once in
-	// RunAutoBenchmark before any per-model goroutine spawns — see comment on
-	// AutoBenchmarkConfig.replayConversations). Each model gets its own queue
-	// backed by the same immutable slice; pulls are index-independent.
-	if cfg.FromDataset != "" {
-		if len(cfg.replayConversations) == 0 {
-			fmt.Fprintf(os.Stderr, "[auto][%s] replay mode with no preloaded conversations\n", shortModelName(cfg.Model))
-			return autoBenchmarkResult{termReason: termReasonError, elapsed: time.Since(startTime)}
-		}
-		st.replay = newReplayQueue(cfg.replayConversations)
-		fmt.Fprintf(os.Stderr, "[auto][%s] replay %d conversations queued\n",
-			shortModelName(cfg.Model), st.replay.Total())
-	}
-
 	// Sessions from the replay file or generated ones. Each model opens its own
 	// stream, and sessions pass through a small bounded channel, so memory
 	// stays flat regardless of file size.
-	if cfg.FromDataset == "" {
-		stream, err := openSessions(cfg, 8)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[auto][%s] open sessions: %v\n",
-				shortModelName(cfg.Model), err)
-			return autoBenchmarkResult{termReason: termReasonError, elapsed: time.Since(startTime)}
-		}
-		st.routerReplay = stream
-		defer stream.Close()
-		if cfg.RouterReplayFile != "" {
-			fmt.Fprintf(os.Stderr, "[auto][%s] router-replay streaming %d sessions (chan cap=8)\n",
-				shortModelName(cfg.Model), stream.Total())
-		}
+	stream, err := openSessions(cfg, 8)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[auto][%s] open sessions: %v\n",
+			shortModelName(cfg.Model), err)
+		return autoBenchmarkResult{termReason: termReasonError, elapsed: time.Since(startTime)}
+	}
+	st.routerReplay = stream
+	defer stream.Close()
+	if cfg.RouterReplayFile != "" {
+		fmt.Fprintf(os.Stderr, "[auto][%s] router-replay streaming %d sessions (chan cap=8)\n",
+			shortModelName(cfg.Model), stream.Total())
 	}
 
 	spawnSeries := func(seriesNum int) {
@@ -2497,20 +2435,6 @@ func runSingleModelBenchmark(
 			workerGate = st.hotGate
 		}
 
-		if st.replay != nil {
-			seriesWg.Add(1)
-			st.activeReplayWorkers.Add(1)
-			go func() {
-				defer seriesWg.Done()
-				defer st.activeReplayWorkers.Add(-1)
-				var endpointOverride string
-				if endpointRouter != nil {
-					endpointOverride = endpointRouter.EndpointForSeries(seriesNum)
-				}
-				runReplaySeriesLoop(withSlot(benchCtx, seriesNum, isHot), cfg, st, rdw, st.replay, endpointOverride, updateSnap, workerGate)
-			}()
-			return
-		}
 		seriesWg.Add(1)
 		st.activeReplayWorkers.Add(1)
 		go func() {
@@ -2606,28 +2530,6 @@ func runSingleModelBenchmark(
 		}, func() int { return int(st.activeReplayWorkers.Load()) })
 	}
 
-	// Replay-mode drain watcher: when every worker has exited (queue drained
-	// or context cancelled) signal termChan so the main select unblocks with a
-	// clean termReasonReplayDone. Runs independently of the evaluator.
-	if st.replay != nil {
-		go func() {
-			seriesWg.Wait()
-			// Only surface a clean "replay done" if we actually finished the
-			// queue — if the context was cancelled (SIGINT / timeout) the main
-			// select already has the right termReason.
-			select {
-			case <-benchCtx.Done():
-				return
-			default:
-			}
-			if st.replay.Remaining() == 0 {
-				select {
-				case termChan <- termReasonReplayDone:
-				default:
-				}
-			}
-		}()
-	}
 	// Underfill watcher: the corpus ran out and the admitted slots cannot be
 	// filled, so the run has stopped measuring the load it reports.
 	//
@@ -2722,19 +2624,6 @@ func runSingleModelBenchmark(
 			return true
 		}
 
-		// Replay mode: exit once the queue drains and every worker has reported
-		// its last conversation as completed. Without this check the evaluator
-		// would keep ticking until --timeout — the drain watcher delivers a
-		// termReason but can't close evaluatorDone from the outside.
-		if st.replay != nil && st.replay.Remaining() == 0 &&
-			st.seriesReplayCompleted.Load() >= int64(st.replay.Total()) {
-			select {
-			case termChan <- termReasonReplayDone:
-			default:
-			}
-			return true
-		}
-
 		// Same drain check for tree-aware router replay: the drain watcher
 		// signals termChan but cannot close evaluatorDone, so the evaluator
 		// must detect completion itself or it ticks until --timeout.
@@ -2745,29 +2634,6 @@ func runSingleModelBenchmark(
 			default:
 			}
 			return true
-		}
-
-		// Optional early stop: once the queue is drained and the count of
-		// still-active workers has dropped below the target concurrency, we
-		// can no longer keep the gate saturated — remaining work is the long
-		// tail of a few slow conversations. Cut the run to avoid skewing
-		// throughput numbers with under-utilized time.
-		if cfg.ReplayStopAtLowConcurrency && st.replay != nil && st.replay.Remaining() == 0 {
-			active := st.activeReplayWorkers.Load()
-			target := int64(cfg.Concurrency)
-			if target <= 0 {
-				// Auto-concurrency mode — use the hill-climber's current target.
-				st.mu.Lock()
-				target = int64(st.concurrency)
-				st.mu.Unlock()
-			}
-			if active > 0 && target > 0 && active < target {
-				select {
-				case termChan <- termReasonReplayLowConcurrency:
-				default:
-				}
-				return true
-			}
 		}
 
 		// Check --total limit
@@ -3145,13 +3011,6 @@ func runSingleModelBenchmark(
 			gateNormalWait:    gateNormalWait,
 			gateHotActive:     gateHotActive,
 		}
-		if st.replay != nil {
-			finalSnap.replayTotal = st.replay.Total()
-			finalSnap.replayCompleted = st.seriesReplayCompleted.Load()
-			finalSnap.replayRemaining = st.replay.Remaining()
-			finalSnap.replayActive = st.activeReplayWorkers.Load()
-			finalSnap.seriesRetired = st.seriesRetired.Load()
-		}
 		if st.routerReplay != nil {
 			finalSnap.replayTotal = st.routerReplay.Total()
 			finalSnap.sessionsStarted = st.sessionsStarted.Load()
@@ -3289,24 +3148,6 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 			return err
 		}
 	}
-	if cfg.FromDataset != "" {
-		if cfg.MaxRetries > 0 {
-			// The dataset path goes through llm.Chat, not the replay poster, so
-			// the status retry has nothing to attach to: say so rather than
-			// letting the run record a policy it does not apply.
-			fmt.Fprintf(os.Stderr, "[auto] --max-retries applies to router replay and synthetic runs only; "+
-				"a --from-dataset run does not retry and every non-2xx is an error\n")
-		}
-		fmt.Printf("Replay mode: dataset=%s replay-series=%d run-id=%s. Loading dataset...\n",
-			cfg.FromDataset, cfg.ReplaySeries, cfg.RunID)
-		convs, err := LoadConversationDataset(ctx, cfg.FromDataset, cfg.ReplaySeries)
-		if err != nil {
-			return fmt.Errorf("failed to load dataset %q: %w", cfg.FromDataset, err)
-		}
-		cfg.replayConversations = convs
-		fmt.Printf("Loaded %d conversations. Starting auto benchmark...\n\n", len(convs))
-	}
-
 	// Tree-aware router replay: only the header (line 1) is read here so
 	// we can show the summary up front. Sessions are streamed by each
 	// model's runSingleModelBenchmark via its own stream over the file.
@@ -3386,47 +3227,45 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 		fmt.Println(shape)
 	}
 
-	if cfg.FromDataset == "" {
-		// --dump-dir wins where both apply: it is the wider capture, and it
-		// already contains every exchange the garbage-only one would have
-		// taken (each .meta.json carries the verdict, so they stay findable).
-		switch {
-		case cfg.DumpDir != "":
-			d, err := newRequestDumper(dumpAll, cfg.DumpDir, cfg.DumpLimit)
-			if err != nil {
-				return err
-			}
-			cfg.dumper = d
-			fmt.Printf("Dumping verbatim exchanges to %s (limit %d)\n", cfg.DumpDir, cfg.DumpLimit)
-		case cfg.DumpMissDir != "":
-			d, err := newRequestDumper(dumpMisses, cfg.DumpMissDir, cfg.DumpLimit)
-			if err != nil {
-				return err
-			}
-			d.onlySubstituted = cfg.DumpMissSubstitutedOnly
-			cfg.dumper = d
-			fmt.Printf("Dumping exchanges with a wrong or missing id to %s (limit %d, substituted-only=%v; garbage exchanges included)\n",
-				cfg.DumpMissDir, cfg.DumpLimit, cfg.DumpMissSubstitutedOnly)
-		case cfg.Verify && cfg.DumpGarbage:
-			// On by default, because a corrupt response is the one verdict
-			// that cannot be reconstructed once the run is over, and it is
-			// rare enough to keep whole. The directory is only created if
-			// something goes wrong (see ensureDir), so a clean run pays
-			// nothing and leaves nothing behind.
-			d, err := newRequestDumper(dumpGarbage, cfg.DumpGarbageDir, cfg.DumpLimit)
-			if err != nil {
-				return err
-			}
-			cfg.dumper = d
-			if cfg.DumpGarbageDir != "" {
-				fmt.Printf("Dumping garbage exchanges to %s (limit %d)\n", cfg.DumpGarbageDir, cfg.DumpLimit)
-			}
+	// --dump-dir wins where both apply: it is the wider capture, and it
+	// already contains every exchange the garbage-only one would have
+	// taken (each .meta.json carries the verdict, so they stay findable).
+	switch {
+	case cfg.DumpDir != "":
+		d, err := newRequestDumper(dumpAll, cfg.DumpDir, cfg.DumpLimit)
+		if err != nil {
+			return err
 		}
-		if cfg.Verify {
-			cfg.graphs = newGraphOwners()
-			cfg.graphs.synthetic, cfg.graphs.seed = cfg.synthetic(), cfg.Seed
-			fmt.Println("Coherency verification enabled: every response is compared with its query's known answer")
+		cfg.dumper = d
+		fmt.Printf("Dumping verbatim exchanges to %s (limit %d)\n", cfg.DumpDir, cfg.DumpLimit)
+	case cfg.DumpMissDir != "":
+		d, err := newRequestDumper(dumpMisses, cfg.DumpMissDir, cfg.DumpLimit)
+		if err != nil {
+			return err
 		}
+		d.onlySubstituted = cfg.DumpMissSubstitutedOnly
+		cfg.dumper = d
+		fmt.Printf("Dumping exchanges with a wrong or missing id to %s (limit %d, substituted-only=%v; garbage exchanges included)\n",
+			cfg.DumpMissDir, cfg.DumpLimit, cfg.DumpMissSubstitutedOnly)
+	case cfg.Verify && cfg.DumpGarbage:
+		// On by default, because a corrupt response is the one verdict
+		// that cannot be reconstructed once the run is over, and it is
+		// rare enough to keep whole. The directory is only created if
+		// something goes wrong (see ensureDir), so a clean run pays
+		// nothing and leaves nothing behind.
+		d, err := newRequestDumper(dumpGarbage, cfg.DumpGarbageDir, cfg.DumpLimit)
+		if err != nil {
+			return err
+		}
+		cfg.dumper = d
+		if cfg.DumpGarbageDir != "" {
+			fmt.Printf("Dumping garbage exchanges to %s (limit %d)\n", cfg.DumpGarbageDir, cfg.DumpLimit)
+		}
+	}
+	if cfg.Verify {
+		cfg.graphs = newGraphOwners()
+		cfg.graphs.synthetic, cfg.graphs.seed = cfg.synthetic(), cfg.Seed
+		fmt.Println("Coherency verification enabled: every response is compared with its query's known answer")
 	}
 
 	// Replay content sizing, every model against its own server, before the
@@ -3437,16 +3276,14 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 	// calibration took. Calibration has its own bound instead
 	// (calibrateTotalTimeout).
 	scales := make([]replaySizingResolution, len(models))
-	if cfg.FromDataset == "" {
-		var err error
-		scales, err = calibrateModels(ctx, cfg, models)
-		if err != nil {
-			return err
-		}
+	var err error
+	scales, err = calibrateModels(ctx, cfg, models)
+	if err != nil {
+		return err
 	}
 
 	// --timeout counts from here: the moment the first model starts its
-	// load. Everything before (dataset, header, calibration) is setup.
+	// load. Everything before (header, calibration) is setup.
 	// Each model's elapsed time, run-params timestamp, live-view origin and
 	// realtime session clocks all start after this point too.
 	if cfg.Timeout > 0 {

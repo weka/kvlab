@@ -246,7 +246,6 @@ replay:
   maxConcurrency: 0        # hill-climber upper bound, only relevant when concurrency=0 (0 = binary default)
   requestTimeout: ""       # per-request timeout, e.g. "5m"
   abortOnCollapse: false   # abort if windowed cache hit rate collapses
-  replayStopAtLowConcurrency: false
   stderrLogs: false
 
   # Print request errors to the pod log as they happen, rate-limited to at

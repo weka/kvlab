@@ -30,7 +30,7 @@ timeline on.
 | Flag | Meaning |
 |---|---|
 | `--models` / `--model` | Endpoint(s) to benchmark; repeatable, run concurrently. A bare `http(s)://` URL autodiscovers `/v1` and the model id (see the README). Helm: `endpoint`, `model`. |
-| `--router-replay-file` | The replay file. Mutually exclusive with `--from-dataset`. Helm: `replay.replayFile`. |
+| `--router-replay-file` | The replay file. Helm: `replay.replayFile`. |
 | `--router-replay-roles` | Comma-separated instance roles to replay (default: all), e.g. `main,sub-agent` to drop helper side-calls. Helm: `replay.replayRoles`. |
 | `--timeout` | Wall-clock limit of the run, prints the summary at the end. Helm: `duration`. |
 
@@ -99,7 +99,7 @@ Covered in the README ([Verify mode](../README.md#verify-mode-and-performance-mo
 `--verify` (true), `--verify-continue-on-contamination`, `--verify-force-eos`,
 `--dump-dir`, `--dump-limit` (200), `--dump-garbage` (true),
 `--dump-garbage-dir`, `--dump-miss-dir`, `--dump-miss-substituted-only`.
-`--verify=false` turns it off and `ignore_eos` on. Not available with `--from-dataset`. Helm: `verify.enabled` (true), `verify.forceEos`,
+`--verify=false` turns it off and `ignore_eos` on. Helm: `verify.enabled` (true), `verify.forceEos`,
 `verify.continueOnContamination`.
 Dead-series capture and repro: `--repro-capture` (garbage), `--repro-repeat` (3), `--repro-max` (50),
 `--repro-token-ids` (true); see [repro.md](repro.md).
@@ -119,10 +119,9 @@ Dead-series capture and repro: `--repro-capture` (garbage), `--repro-repeat` (3)
 | `--max-retries` | 0 (off) | How many times to re-send after a `--retry-statuses` answer, each after `--retry-delay`. 0 keeps every non-2xx an error, as a run has by default. Helm: `replay.maxRetries`. |
 | `--retry-delay` | 5s | Sleep between those attempts, jittered ±20%. Helm: `replay.retryDelay`. |
 | `--abort-on-collapse` | false | Abort if the windowed cache hit rate stays below 50% for 2 minutes. Helm: `replay.abortOnCollapse`. |
-| `--replay-stop-at-low-concurrency` | false | Stop once the queue is drained and active workers fall below `--concurrency`. Helm: `replay.replayStopAtLowConcurrency`. |
 | `--random-gate-order` | true | Wake waiting sessions on the concurrency gate in random order; `=false` is strict FIFO. |
 | `--endpoint-overload-threshold` | 1.2 | Multi-endpoint specs (`a\|b\|c`): a series sticks to its endpoint until its in-flight exceeds this multiple of its fair share, then fails over. |
-| `--dry-run` (+ `--dry-run-cold-tps` 1000000, `-warm-tps` 10000000, `-output-tps` 100000) | false | Drive the replay pipeline with synthetic timing and no HTTP requests, to watch cache evolution offline. Not for `--from-dataset`. Helm: `replay.dryRun`, `replay.dryRun{Cold,Warm,Output}TPS`. |
+| `--dry-run` (+ `--dry-run-cold-tps` 1000000, `-warm-tps` 10000000, `-output-tps` 100000) | false | Drive the replay pipeline with synthetic timing and no HTTP requests, to watch cache evolution offline. Helm: `replay.dryRun`, `replay.dryRun{Cold,Warm,Output}TPS`. |
 
 ## 2. Fixed-pool replay
 
@@ -207,14 +206,6 @@ kvlab benchmark auto --models http://YOUR-LLM-HOST:8000 --timeout 30m \
 | `--max-series`, `--start-series`, `--series`, `--concurrency`, `--max-concurrency`, `--admit-every`, `--admit-count` | see section 2 | Same scaling controls. |
 | `--verbose-cache`, `--print-responses` | false | Diagnostics; both force non-TTY display. |
 
-**Dataset replay** (`--from-dataset <short-name>`, e.g. `hermes-lambda`). Replays
-conversations from a dataset instead of synthetic prompts: each series is one
-conversation, and when done its slot pulls the next from the queue until the
-queue drains. `--replay-series N` limits how many rows are loaded; with it (and
-no `--series`/`--admit-every`) start and max series default to N. Defaults
-`--max-output-tokens` to 32000. Per-run stamping (`--replay-no-stamp`),
-`--limit-context` and `--replay-stop-at-low-concurrency` apply.
-
 ## 4. Eval command
 
 `kvlab eval simple-tool` evaluates tool-calling: the model must drive an increment tool through a chain of
@@ -244,6 +235,6 @@ left empty are not passed, so the binary's defaults apply.
 | Real-time ramp and gates | `replay.startSessions`, `maxSessions`, `admitEvery`, `admitCount`, `ttftLimit`, `ttftWindow`, `ttftLimitStat`, `decodeRateMin`, `skipIdle`, `allowUnderfill`, `reuseSessions` (true) |
 | Fixed pool only | `replay.series` (256), `concurrency` (28), `hotConcurrency` (4) |
 | Both | `replay.maxConcurrency`, `concurrencyCap` (real-time ceiling), `requestTimeout`, `maxOutputTokens`, `maxRequestsPerSession`, `replaySeries`, `replayRoles`, `replayNoStamp`, `limitContext`, `dropLateSystem` |
-| Run control | `duration` (8h), `abortOnCollapse`, `replayStopAtLowConcurrency`, `printErrorsThreshold` (`1s`), `stderrLogs`, `vllmMetricsUrls` |
+| Run control | `duration` (8h), `abortOnCollapse`, `printErrorsThreshold` (`1s`), `stderrLogs`, `vllmMetricsUrls` |
 | Offline simulation | `replay.dryRun`, `dryRunColdTPS`, `dryRunWarmTPS`, `dryRunOutputTPS` |
 | Verification | `verify.enabled`, `verify.forceEos`, `verify.continueOnContamination` |

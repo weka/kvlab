@@ -207,27 +207,6 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		return fmt.Errorf("unknown profile %q (supported: agentic)", c.Profile)
 	}
 
-	// Replay defaults: conversations carry real tool-using assistant turns, so
-	// give the model room to respond fully. Manual --max-output-tokens still wins.
-	if c.FromDataset != "" && c.MaxOutputTokens == 0 {
-		c.MaxOutputTokens = 32000
-	}
-
-	// Replay series-count defaults: in replay mode, --replay-series N defines
-	// the total work. Unless the user explicitly set --start-series / --max-series
-	// (or the --series shortcut), pin both to N so all N conversations can be
-	// in flight at once — concurrency is bounded by --concurrency anyway, so
-	// extra series slots just wait idle on the gate. Saves the user from
-	// repeating the number three times.
-	if c.FromDataset != "" && c.ReplaySeries > 0 && c.Series == 0 && c.AdmitEvery <= 0 {
-		if startSeries <= 0 {
-			startSeries = c.ReplaySeries
-		}
-		if maxSeries <= 0 {
-			maxSeries = c.ReplaySeries
-		}
-	}
-
 	ctx := context.Background()
 	ctx, shutdown, err := config.Init(ctx, "benchmark_auto")
 	if err != nil {
@@ -279,7 +258,6 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		GlobalCacheHitRateTarget:      c.GlobalCacheHitRateTarget,
 		MaxOutputTokens:               c.MaxOutputTokens,
 		ExhaustSessions:               c.ExhaustSessions,
-		FromDataset:                   c.FromDataset,
 		ReplaySeries:                  c.ReplaySeries,
 		ReplayMaxRequestsPerSession:   c.ReplayMaxRequestsPerSession,
 		LimitContext:                  c.LimitContext,
@@ -310,7 +288,6 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		ReplayNoStamp:                 c.ReplayNoStamp,
 		NoStream:                      c.NoStream,
 		AbortOnCollapse:               c.AbortOnCollapse,
-		ReplayStopAtLowConcurrency:    c.ReplayStopAtLowConcurrency,
 		Verify:                        c.Verify,
 		VerifyContinueOnContamination: c.VerifyContinueOnContamination,
 		DumpDir:                       c.DumpDir,
@@ -337,21 +314,11 @@ func (c *BenchmarkAutoCommand) Execute(args []string) error {
 		FIFOGateOrder:      c.FIFOGateOrder(),
 	}
 
-	if c.FromDataset != "" && c.RouterReplayFile != "" {
-		return fmt.Errorf("--from-dataset and --router-replay-file are mutually exclusive")
-	}
-
-	if err := c.validateVerify(); err != nil {
-		return err
-	}
 	if err := c.validateVerifyForceEOS(); err != nil {
 		return err
 	}
 	if err := c.validateDumpGarbage(); err != nil {
 		return err
-	}
-	if c.DryRun && c.FromDataset != "" {
-		return fmt.Errorf("--dry-run is not supported with --from-dataset")
 	}
 	if err := c.validateRealtime(os.Stderr); err != nil {
 		return err
@@ -695,14 +662,14 @@ func (c *BenchmarkAutoOptions) validateLateSystem() error {
 
 // resolveVerify turns --verify as given into Verify. Unset, it is on wherever
 // there is an answer to check: a router replay or synthetic run that sends its
-// requests. A dataset replay and a dry run have none, so there the default is
-// off rather than an error; asking for it explicitly still goes through validateVerify.
+// requests. A dry run has none, so there the default is off rather than an
+// error.
 //
 // Any boolean spelling is taken, because BENCHMARK_VERIFY=1 is a normal way to
 // write one.
 func (c *BenchmarkAutoOptions) resolveVerify() error {
 	if c.VerifyFlag == "" {
-		c.Verify = c.FromDataset == "" && !c.DryRun
+		c.Verify = !c.DryRun
 		return nil
 	}
 	on, err := strconv.ParseBool(c.VerifyFlag)
@@ -710,17 +677,6 @@ func (c *BenchmarkAutoOptions) resolveVerify() error {
 		return fmt.Errorf("--verify=%s: want true or false", c.VerifyFlag)
 	}
 	c.Verify = on
-	return nil
-}
-
-func (c *BenchmarkAutoOptions) validateVerify() error {
-	// A dataset conversation has no known answer. Ignoring the flag there would
-	// report a validation section of all zeroes, indistinguishable from a
-	// fleet that passed.
-	if c.Verify && c.FromDataset != "" {
-		return fmt.Errorf("--verify is not supported with --from-dataset: the dataset path " +
-			"replays raw text, which has no known answer to compare a response with")
-	}
 	return nil
 }
 

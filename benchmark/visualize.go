@@ -290,7 +290,6 @@ type vizRunParams struct {
 	StartSeries int    `json:"startSeries,omitempty"`
 	Timeout     string `json:"timeout,omitempty"`
 	Total       int    `json:"total,omitempty"`
-	Dataset     string `json:"dataset,omitempty"`
 	ReplayFile  string `json:"replayFile,omitempty"`
 	RunID       string `json:"runId,omitempty"`
 }
@@ -306,7 +305,6 @@ func buildVizRunParams(p runParamsRecord) *vizRunParams {
 		StartSeries: p.StartSeries,
 		Timeout:     p.Timeout,
 		Total:       p.TotalRequests,
-		Dataset:     p.FromDataset,
 		ReplayFile:  p.RouterReplayFile,
 		RunID:       p.RunID,
 	}

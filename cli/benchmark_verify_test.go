@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/jessevdk/go-flags"
@@ -32,7 +31,6 @@ func TestVerifyIsTheDefault(t *testing.T) {
 		{"synthetic", "", nil, true},
 		{"synthetic opted out", "", []string{"--verify=false"}, false},
 		{"synthetic dry run", "", []string{"--dry-run"}, false},
-		{"dataset", "", []string{"--from-dataset=d"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			unsetEnv(t, "BENCHMARK_VERIFY")
@@ -46,9 +44,6 @@ func TestVerifyIsTheDefault(t *testing.T) {
 			if err := opts.resolveVerify(); err != nil {
 				t.Fatal(err)
 			}
-			if err := opts.validateVerify(); err != nil {
-				t.Fatalf("a run that never asked for --verify was refused over it: %v", err)
-			}
 			if opts.Verify != tc.want {
 				t.Errorf("Verify = %v, want %v", opts.Verify, tc.want)
 			}
@@ -61,45 +56,6 @@ func TestVerifyIsTheDefault(t *testing.T) {
 	if bad.resolveVerify() == nil {
 		t.Error("a mistyped opt-out was accepted")
 	}
-}
-
-// TestVerifyRejectsUnsupportedModes: --verify silently doing nothing would
-// produce a validation section of all zeroes, which reads exactly like a fleet
-// that passed. Every mode that cannot carry a marker has to say so at startup,
-// while there is still a person watching.
-func TestVerifyRejectsUnsupportedModes(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		opts BenchmarkAutoOptions
-		want string
-	}{
-		{"dataset replay", BenchmarkAutoOptions{Verify: true, FromDataset: "d"}, "--from-dataset"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			err := c.opts.validateVerify()
-			if err == nil {
-				t.Fatalf("--verify accepted with %s: the run would report all-zero validation and "+
-					"be indistinguishable from a fleet that passed", c.name)
-			}
-			if !strings.Contains(err.Error(), c.want) {
-				t.Errorf("error %q never mentions %q, so it does not tell the user what to change", err, c.want)
-			}
-		})
-	}
-
-	t.Run("router replay is accepted", func(t *testing.T) {
-		o := BenchmarkAutoOptions{Verify: true, RouterReplayFile: "r.jsonl"}
-		if err := o.validateVerify(); err != nil {
-			t.Fatalf("--verify rejected on a mode that supports it: %v", err)
-		}
-	})
-
-	t.Run("silent when off", func(t *testing.T) {
-		o := BenchmarkAutoOptions{FromDataset: "d"}
-		if err := o.validateVerify(); err != nil {
-			t.Fatalf("validation fired with --verify off: %v", err)
-		}
-	})
 }
 
 // TestVerifyReciteChoiceMapping pins the string choice to the boolean the

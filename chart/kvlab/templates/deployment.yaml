@@ -178,9 +178,6 @@ spec:
                 {{- if .Values.replay.abortOnCollapse }}
                 --abort-on-collapse \
                 {{- end }}
-                {{- if .Values.replay.replayStopAtLowConcurrency }}
-                --replay-stop-at-low-concurrency \
-                {{- end }}
                 {{- if .Values.replay.printErrorsThreshold }}
                 --print-errors-threshold={{ .Values.replay.printErrorsThreshold }} \
                 {{- end }}

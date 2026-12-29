@@ -37,7 +37,7 @@ type synthShape struct {
 
 // synthetic reports whether the run generates its own sessions.
 func (cfg *AutoBenchmarkConfig) synthetic() bool {
-	return cfg.RouterReplayFile == "" && cfg.FromDataset == ""
+	return cfg.RouterReplayFile == ""
 }
 
 // synthShape resolves the shape options, or says which of them cannot be met.
