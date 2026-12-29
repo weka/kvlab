@@ -113,8 +113,11 @@ Dead-series capture and repro: `--repro-capture` (garbage), `--repro-repeat` (3)
 | `--live-port`, `--live-bind`, `--live-max-requests` | off, `127.0.0.1`, 100000 | Live timeline server; see [replay.md](replay.md#results-kv-details-and-the-timeline). |
 | `--vllm-metrics-url`, `--sglang-metrics-url` | derived from `--models` | Where to scrape the cache-source counters. Helm: `replay.vllmMetricsUrls`. |
 | `--print-errors-threshold` | unset | Print errors to stderr, at most one per interval. Helm: `replay.printErrorsThreshold` (chart default `1s`). |
-| `--max-consecutive-failures` | 512 | Abort after this many failures in a row. |
+| `--max-consecutive-failures` | 512 | Abort after this many failures in a row. Helm: `replay.maxConsecutiveFailures` (0 = the binary default, 512). |
 | `--max-total-errors` | 0 (off) | Abort after this many total errors; 1 stops at the first. |
+| `--retry-statuses` | 503 | Upstream statuses the client waits out and re-sends, comma-separated; 5xx only (429 has its own backoff, 404 drives the `/v1` fallback). Helm: `replay.retryStatuses`. |
+| `--max-retries` | 0 (off) | How many times to re-send after a `--retry-statuses` answer, each after `--retry-delay`. 0 keeps every non-2xx an error, as a run has by default. Helm: `replay.maxRetries`. |
+| `--retry-delay` | 5s | Sleep between those attempts, jittered ±20%. Helm: `replay.retryDelay`. |
 | `--abort-on-collapse` | false | Abort if the windowed cache hit rate stays below 50% for 2 minutes. Helm: `replay.abortOnCollapse`. |
 | `--replay-stop-at-low-concurrency` | false | Stop once the queue is drained and active workers fall below `--concurrency`. Helm: `replay.replayStopAtLowConcurrency`. |
 | `--random-gate-order` | true | Wake waiting sessions on the concurrency gate in random order; `=false` is strict FIFO. |

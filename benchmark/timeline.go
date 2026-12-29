@@ -98,10 +98,12 @@ type timelineReq struct {
 	In     int       `json:"i,omitempty"` // net-of-cache input tokens
 	Cached int       `json:"c,omitempty"`
 	Out    int       `json:"o,omitempty"`
-	TP     float64   `json:"tp,omitempty"` // think pause (ms) immediately before the bar's start
-	RW     float64   `json:"rw,omitempty"` // 429 backoff (ms), part of E2E, drawn after the client wait
-	R4     int       `json:"r4,omitempty"` // number of 429 retries
-	CW     float64   `json:"cw,omitempty"` // client-side wait (ready -> sent) in ms; included in E2E
+	TP     float64   `json:"tp,omitempty"`  // think pause (ms) immediately before the bar's start
+	RW     float64   `json:"rw,omitempty"`  // 429 backoff (ms), part of E2E, drawn after the client wait
+	R4     int       `json:"r4,omitempty"`  // number of 429 retries
+	RSW    float64   `json:"rsw,omitempty"` // 5xx wait-out (ms), part of E2E, drawn after the client wait
+	RS     int       `json:"rs,omitempty"`  // number of 5xx retries
+	CW     float64   `json:"cw,omitempty"`  // client-side wait (ready -> sent) in ms; included in E2E
 	Flags  int       `json:"x,omitempty"`
 	Src    []int     `json:"src,omitempty"` // gpu, host, external, computed
 	Rec    []int     `json:"rc,omitempty"`  // preemptions, discarded tokens, load failures, recompute tokens
@@ -312,6 +314,8 @@ func timelineFromRecord(r requestDataRecord, t0 int64) timelineReq {
 		CW:     cw,
 		RW:     rw,
 		R4:     r.Retries429,
+		RSW:    rsw,
+		RS:     r.RetriesStatus,
 		TP:     tp,
 		TTFT:   r.TTFT,
 		In:     r.InputTokens,

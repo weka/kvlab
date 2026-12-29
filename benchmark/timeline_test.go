@@ -537,6 +537,43 @@ func TestTimelineSegments429Backoff(t *testing.T) {
 	}
 }
 
+// The 5xx wait-out is a segment of its own, after the 429 one, and is taken
+// out of the unattributed gap rather than inflating it.
+func TestTimelineSegments503Backoff(t *testing.T) {
+	// e2e 9700 = 1200 backoff 429 + 700 backoff 5xx + 7800 engine-side.
+	segs, _ := timelineSegments(300, 1200, 9700, 4200, false, goldenKV(), 700)
+	if segs[0] != (tlSeg{segWaitClient, 300}) || segs[1] != (tlSeg{segRetry429, 1200}) || segs[2] != (tlSeg{segRetryStatus, 700}) {
+		t.Fatalf("segs = %+v", segs)
+	}
+	var total float64
+	for _, s := range segs {
+		total += s.ms
+	}
+	if !near(total, 10000) { // client wait + e2e
+		t.Errorf("sum = %.1f, want 10000", total)
+	}
+	// Client-only: the wait is carved out of the first-token span.
+	segs, _ = timelineSegments(0, 0, 5000, 3000, false, nil, 1000)
+	if segs[0] != (tlSeg{segRetryStatus, 1000}) || segs[1] != (tlSeg{segPrefillUnknown, 2000}) {
+		t.Errorf("client-only segs = %+v", segs)
+	}
+	// Both waits larger than e2e are scaled together, never negative.
+	for _, s := range mustSegs(timelineSegments(0, 99999, 500, 100, false, nil, 99999)) {
+		if s.ms < 0 {
+			t.Errorf("negative segment %+v", s)
+		}
+	}
+}
+
+func TestTimelineCarries503Fields(t *testing.T) {
+	base := time.Unix(1_800_000_000, 0)
+	q := timelineFromRecord(requestDataRecord{StartTime: base, ResponseMs: 3000, TTFT: 2500, SeriesNum: 1,
+		RetriesStatus: 4, RetryStatusWaitMs: 1500}, base.UnixMilli())
+	if q.RS != 4 || q.RSW != 1500 || q.Segs[0] != segRetryStatus || q.Segs[1] != 1500 {
+		t.Errorf("q = %+v", q)
+	}
+}
+
 func TestTimelineCarries429Fields(t *testing.T) {
 	base := time.Unix(1_800_000_000, 0)
 	q := timelineFromRecord(requestDataRecord{StartTime: base, ResponseMs: 3000, TTFT: 2500, SeriesNum: 1, Retries429: 3, RetryWaitMs: 1800}, base.UnixMilli())

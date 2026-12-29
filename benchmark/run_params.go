@@ -168,7 +168,9 @@ func buildRunParams(cfg AutoBenchmarkConfig, now time.Time) runParamsRecord {
 	if cfg.StreamIdleTimeout > 0 {
 		p.StreamIdleTimeout = cfg.StreamIdleTimeout.String()
 	}
-	if cfg.MaxRetries > 0 {
+	if cfg.MaxRetries > 0 && cfg.FromDataset == "" {
+		// The dataset path goes through llm.Chat and has no status retry, so
+		// recording the policy there would describe a run that did not apply it.
 		p.RetryStatuses = cfg.RetryStatuses
 		p.MaxRetries = cfg.MaxRetries
 		p.RetryDelay = cfg.RetryDelay.String()

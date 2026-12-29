@@ -213,32 +213,51 @@ func (p *replayPoster) measureIDTokens(ctx context.Context, stamp string) (float
 }
 
 // sendProbe sends a calibration probe and returns the prompt tokens the server
-// reported for it.
+// reported for it. It retries the same way do() does: a fleet that is still
+// starting when the run begins answers 503, and without this the calibration
+// probe would fail the whole run before any request was sent.
 func (p *replayPoster) sendProbe(ctx context.Context, body []byte, nonce string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, calibrateProbeTimeout)
 	defer cancel()
 	attempts := p.endpointAttempts()
-	for i, u := range attempts {
-		resp, err := p.sendOnce(ctx, u, body, false, nonce)
-		if err != nil {
-			return 0, err
+	statusRetries := 0
+	for {
+		var resp *http.Response
+		var raw []byte
+		var err error
+		var used string
+		for i, u := range attempts {
+			resp, err = p.sendOnce(ctx, u, body, false, nonce)
+			if err != nil {
+				return 0, err
+			}
+			used = u
+			raw, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusNotFound && i+1 < len(attempts) {
+				continue
+			}
+			break
 		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusNotFound && i+1 < len(attempts) {
+		if resp.StatusCode/100 == 2 {
+			p.epMu.Lock()
+			if p.epResolved == "" {
+				p.epResolved = used
+			}
+			p.epMu.Unlock()
+			return promptTokensFromUsage(raw)
+		}
+		if retry, wait := p.statusRetryPlan(resp.StatusCode, statusRetries); retry {
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(wait):
+			}
+			statusRetries++
 			continue
 		}
-		if resp.StatusCode/100 != 2 {
-			return 0, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-		}
-		p.epMu.Lock()
-		if p.epResolved == "" {
-			p.epResolved = u
-		}
-		p.epMu.Unlock()
-		return promptTokensFromUsage(raw)
+		return 0, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return 0, fmt.Errorf("no endpoint answered")
 }
 
 // promptTokensFromUsage reads the whole prompt a response's usage reports:

@@ -77,7 +77,7 @@ type replayPoster struct {
 	// in milliseconds while a fleet with no healthy backend takes seconds to
 	// minutes, so this one is counted rather than timed. Empty statuses with
 	// statusRetryMax 0 (both defaults) mean every non-2xx is recorded as the
-	// error it is, exactly as before — see --retry-statuses / --max-retries.
+	// error it is — see --retry-statuses / --max-retries.
 	statusRetryStatuses map[int]bool
 	statusRetryMax      int
 	statusRetryDelayReq time.Duration
@@ -470,16 +470,17 @@ func backoff429(base, spent, budget time.Duration) (time.Duration, bool) {
 // and recovers in seconds to minutes, which is why one is timed by a budget and
 // this one is counted.
 //
-// Off (retry=false) for every status the operator has not opted into, so a run
-// that configures nothing behaves exactly as it always did.
+// Off (retry=false) for every status the operator has not opted into: a run
+// that configures nothing records every non-2xx as the error it is.
 func (p *replayPoster) statusRetryPlan(status, alreadyRetried int) (bool, time.Duration) {
 	if p.statusRetryMax <= 0 || !p.statusRetryStatuses[status] || alreadyRetried >= p.statusRetryMax {
 		return false, 0
 	}
-	if p.statusRetryDelayReq <= 0 {
-		return false, 0
+	delay := p.statusRetryDelayReq
+	if delay <= 0 {
+		delay = retryStatusDefaultDelay
 	}
-	return true, statusRetryDelay(p.statusRetryDelayReq)
+	return true, statusRetryDelay(delay)
 }
 
 // statusRetryDelay jitters the configured sleep by +/-20%. The requests that
@@ -504,6 +505,10 @@ func (p *replayPoster) applyStatusRetry(cfg AutoBenchmarkConfig) {
 	p.statusRetryMax = cfg.MaxRetries
 	p.statusRetryDelayReq = cfg.RetryDelay
 }
+
+// retryStatusDefaultDelay is what --retry-delay defaults to, and what
+// statusRetryPlan falls back to when a config sets retries without a delay.
+const retryStatusDefaultDelay = 5 * time.Second
 
 // sendOnce POSTs bodyBytes to url with the poster's auth/accept headers.
 func (p *replayPoster) sendOnce(ctx context.Context, url string, bodyBytes []byte, stream bool, xRequestID string) (*http.Response, error) {
@@ -773,12 +778,13 @@ func (p *replayPoster) do(
 				time.Since(startTime).Round(time.Millisecond),
 				retryWait.Round(time.Millisecond), retries, strings.TrimSpace(string(body)))
 		}
-		// Stated the way the exhausted-429 message states it: the retries spent,
-		// the total time the wait cost, how much of it was sleeping. Only for
-		// a status the policy actually retries — a different failure after a
-		// retried one keeps its own message.
+		// Stated the way the exhausted-429 message states it. statusWait is the
+		// failed attempts plus their sleeps, so it is named as the wait it is
+		// rather than as sleeping — a 502 that held for ten seconds before
+		// answering is wait, not sleep. Only for a status the policy actually
+		// retries — a different failure after a retried one keeps its message.
 		if statusRetries > 0 && p.statusRetryStatuses[resp.StatusCode] {
-			m.Error = fmt.Errorf("status %d after %d retries (%v elapsed, %v of it sleeping): %s",
+			m.Error = fmt.Errorf("status %d after %d retries (%v elapsed, %v of it waiting out retries): %s",
 				resp.StatusCode, statusRetries, time.Since(startTime).Round(time.Millisecond),
 				statusWait.Round(time.Millisecond), strings.TrimSpace(string(body)))
 		}

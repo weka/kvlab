@@ -959,10 +959,11 @@ var KVLabTimeline = (function () {
       }
       // Every wait, by where it happened.
       var unattr = 0;
-      if (q.tm && !(q.x & FLAG_TRUNC)) unattr = Math.max(0, e2e - (q.rw || 0) - (q.tm[0] + q.tm[1] + q.tm[2] + q.tm[3] + q.tm[4] + q.tm[5]));
-      if (cw > 0 || q.rw > 0 || (q.x & FLAG_WAITING) || (q.tm && (q.tm[0] > 0 || q.tm[1] > 0 || unattr > 1))) {
+      if (q.tm && !(q.x & FLAG_TRUNC)) unattr = Math.max(0, e2e - (q.rw || 0) - (q.rsw || 0) - (q.tm[0] + q.tm[1] + q.tm[2] + q.tm[3] + q.tm[4] + q.tm[5]));
+      if (cw > 0 || q.rw > 0 || q.rsw > 0 || (q.x & FLAG_WAITING) || (q.tm && (q.tm[0] > 0 || q.tm[1] > 0 || unattr > 1))) {
         html += "<table>";
         if (q.rw > 0) html += "<tr><td><i style='background:" + colors[14] + "'></i>429 shed / backoff (" + (q.r4 || 0) + " retries)</td><td>" + fmtDur(q.rw) + "</td></tr>";
+        if (q.rsw > 0) html += "<tr><td><i style='background:" + colors[15] + "'></i>5xx unavailable / backoff (" + (q.rs || 0) + " retries)</td><td>" + fmtDur(q.rsw) + "</td></tr>";
         if ((q.x & FLAG_WAITING)) html += "<tr><td><i style='background:" + colors[WAIT_CLIENT] + "'></i>client wait (still waiting)</td><td>" + fmtDur(Math.max(0, now - q.t)) + "</td></tr>";
         else if (cw > 0) html += "<tr><td><i style='background:" + colors[WAIT_CLIENT] + "'></i>client wait (concurrency limit)</td><td>" + fmtDur(cw) + "</td></tr>";
         if (q.tm && q.tm[1] > 0) html += "<tr><td><i style='background:" + colors[0] + "'></i>engine queue: other</td><td>" + fmtDur(q.tm[1]) + "</td></tr>";

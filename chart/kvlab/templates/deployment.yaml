@@ -188,7 +188,10 @@ spec:
                 --max-consecutive-failures={{ . | int64 }} \
                 {{- end }}
                 {{- with .Values.replay.retryStatuses }}
-                --retry-statuses={{ . | quote }} \
+                {{- /* A YAML list joins into the comma-separated form the flag
+                       takes; rendered raw it would come out as "[502 503]"
+                       and the binary would reject it. */}}
+                --retry-statuses={{ (kindIs "slice" . | ternary (join "," .) .) | quote }} \
                 {{- end }}
                 {{- with .Values.replay.maxRetries }}
                 --max-retries={{ . | int64 }} \
@@ -196,7 +199,6 @@ spec:
                 {{- with .Values.replay.retryDelay }}
                 --retry-delay={{ . }} \
                 {{- end }}
-
                 {{- if .Values.replay.stderrLogs }}
                 --stderr-logs \
                 {{- end }}

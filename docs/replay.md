@@ -365,7 +365,9 @@ queue; unattributed network/frontend), then prefill split by token share into
 computed / external / host / GPU cache (kv_fetch counted in the external share),
 preempted, decode. Requests with no engine details use client timestamps and a
 single "prefill (unknown source)" colour. Time backing off after a 429 is its own
-wait (`retries_429`, `retry_wait_ms`). A session's think pause is shaded faintly
+wait (`retries_429`, `retry_wait_ms`), and so is time spent waiting out an
+unavailable fleet under `--retry-statuses` (`retries_status`,
+`retry_status_wait_ms`). A session's think pause is shaded faintly
 (`think_pause_ms`).
 
 Under the toolbar a state line counts active sessions as in flight / waiting at

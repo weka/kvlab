@@ -3290,6 +3290,13 @@ func RunAutoBenchmark(ctx context.Context, cfg AutoBenchmarkConfig) error {
 		}
 	}
 	if cfg.FromDataset != "" {
+		if cfg.MaxRetries > 0 {
+			// The dataset path goes through llm.Chat, not the replay poster, so
+			// the status retry has nothing to attach to: say so rather than
+			// letting the run record a policy it does not apply.
+			fmt.Fprintf(os.Stderr, "[auto] --max-retries applies to router replay and synthetic runs only; "+
+				"a --from-dataset run does not retry and every non-2xx is an error\n")
+		}
 		fmt.Printf("Replay mode: dataset=%s replay-series=%d run-id=%s. Loading dataset...\n",
 			cfg.FromDataset, cfg.ReplaySeries, cfg.RunID)
 		convs, err := LoadConversationDataset(ctx, cfg.FromDataset, cfg.ReplaySeries)

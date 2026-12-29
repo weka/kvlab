@@ -143,6 +143,8 @@ func buildReportTable(vr []vizRecord, tl []*timelineReq) ([]reportCol, [][]any) 
 			colDef{name: "tp", get: func(i int) any { return q(i).TP }},
 			colDef{name: "rw", get: func(i int) any { return q(i).RW }},
 			colDef{name: "r4", get: func(i int) any { return float64(q(i).R4) }},
+			colDef{name: "rsw", get: func(i int) any { return q(i).RSW }},
+			colDef{name: "rs", get: func(i int) any { return float64(q(i).RS) }},
 			colDef{name: "cw", get: func(i int) any { return q(i).CW }},
 			colDef{name: "x", get: func(i int) any { return float64(q(i).Flags) }},
 			// The timeline's end-to-end time is resp + cw except when resp is

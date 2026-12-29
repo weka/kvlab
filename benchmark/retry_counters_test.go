@@ -6,9 +6,7 @@ import (
 	"time"
 )
 
-// The 429 backoff aggregates are what the "429 backoff" summary line prints.
-// They were read but never written, so the line could never appear however
-// many sheds a run waited out.
+// The 429 backoff aggregates are what the summary's "429 backoff" line prints.
 func TestRecordReplayRequestAccumulates429RetryCounters(t *testing.T) {
 	cfg := AutoBenchmarkConfig{Model: "dynamic/http://h:1/v1,type=openai_vllm,model=m"}
 	st := newTestAutoState(4)

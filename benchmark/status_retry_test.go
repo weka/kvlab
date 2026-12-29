@@ -118,7 +118,7 @@ func TestReplayGivesUpAfterMaxRetries(t *testing.T) {
 	if errorKindOf(m.Error) != ErrorKindHTTP {
 		t.Errorf("error %q no longer classifies as %s", m.Error, ErrorKindHTTP)
 	}
-	for _, want := range []string{"503", "3 retries", "elapsed", "sleeping"} {
+	for _, want := range []string{"503", "3 retries", "elapsed", "waiting out retries"} {
 		if !strings.Contains(m.Error.Error(), want) {
 			t.Errorf("error %q is missing %q", m.Error, want)
 		}
@@ -240,25 +240,17 @@ func TestReplayStatusRetryDoesNotSpendThe429Budget(t *testing.T) {
 	}
 }
 
-// The 429 and status-retry aggregates are what the summary lines print. The
-// 429 pair was read but never written (the "429 backoff" line could never
-// appear), so both pairs are pinned here.
-func TestRecordReplayRequestAccumulatesRetryCounters(t *testing.T) {
+// The status-retry aggregates are what the summary's "5xx backoff" line
+// prints.
+func TestRecordReplayRequestAccumulatesStatusRetryCounters(t *testing.T) {
 	cfg := AutoBenchmarkConfig{Model: "dynamic/http://h:1/v1,type=openai_vllm,model=m"}
 	st := newTestAutoState(4)
 	var cold time.Duration
 	recordReplayRequest(cfg, st, nil, RequestMetrics{
-		Retries429: 2, RetryWait: 30 * time.Millisecond,
 		RetriesStatus: 3, RetryStatusWait: 15 * time.Second,
 	}, false, &cold)
 	recordReplayRequest(cfg, st, nil, RequestMetrics{Error: fmt.Errorf("status 503: down")}, false, &cold)
 
-	if got := st.totalRetries429.Load(); got != 2 {
-		t.Errorf("totalRetries429 = %d, want 2", got)
-	}
-	if got := st.totalRetryWaitNs.Load(); got != int64(30*time.Millisecond) {
-		t.Errorf("totalRetryWaitNs = %d, want %d", got, int64(30*time.Millisecond))
-	}
 	if got := st.totalRetriesStatus.Load(); got != 3 {
 		t.Errorf("totalRetriesStatus = %d, want 3", got)
 	}
