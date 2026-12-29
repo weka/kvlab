@@ -638,6 +638,8 @@ func recordReplayRequest(
 	}
 
 	st.totalCompleted.Add(1)
+	st.totalRetries429.Add(int64(metrics.Retries429))
+	st.totalRetryWaitNs.Add(int64(metrics.RetryWait))
 	if isErr {
 		st.totalErrors.Add(1)
 		st.errorKinds.add(errorKindOf(metrics.Error))
