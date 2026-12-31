@@ -967,8 +967,10 @@ func (p *graphPrompt) graphLeaks(resp string) []string {
 }
 
 // buildGraphBody renders p in the target's wire format. The tools array keeps
-// its captured count and size, with tool use turned off: a tool call would
-// take the place of the answer.
+// its captured count and size, and tool_choice is "auto": under "none" a server
+// may leave the tools out of the prompt, and with them the prompt's captured
+// size and the part of the tree they define. The prompt asks for text, so a
+// model that calls a tool instead has given no answer and is scored that way.
 func buildGraphBody(p *graphPrompt, req RouterReplayRequest, apiType, model, stamp string, maxTokens int, forceVolume bool, reasoningEffort, thinking string) ([]byte, error) {
 	body := map[string]interface{}{"model": model, "max_tokens": maxTokens, "stream": req.Stream}
 	if req.Temperature != nil {
@@ -1075,7 +1077,7 @@ func graphAnthropicBody(body map[string]interface{}, p *graphPrompt, req RouterR
 			tools[i]["description"] = treeText(d)
 		}
 		body["tools"] = prependRunStampTool(tools, stamp)
-		body["tool_choice"] = map[string]string{"type": "none"}
+		body["tool_choice"] = map[string]string{"type": "auto"}
 	}
 }
 
@@ -1096,7 +1098,7 @@ func graphOpenAIBody(body map[string]interface{}, p *graphPrompt, req RouterRepl
 			tools[i]["function"].(map[string]interface{})["description"] = treeText(d)
 		}
 		body["tools"] = prependRunStampToolOpenAI(tools, stamp)
-		body["tool_choice"] = "none"
+		body["tool_choice"] = "auto"
 	}
 }
 

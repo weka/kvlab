@@ -484,6 +484,31 @@ func TestGraphBodyIsStandardJSON(t *testing.T) {
 	}
 }
 
+// Tools stay in the prompt only if the request leaves their use open.
+func TestGraphToolChoice(t *testing.T) {
+	p := newGraphSession().prompt(graphReq(userText("u0", 4000)), "s", graphSz, 100)
+	for api, want := range map[string]string{
+		"openai_vllm":   `"auto"`,
+		"openai_sglang": `"auto"`,
+		"anthropic":     `{"type":"auto"}`,
+	} {
+		b, err := buildGraphBody(p, graphReq(userText("u0", 4000)), api, "m", "s", 100, false, "none", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Tools      []json.RawMessage `json:"tools"`
+			ToolChoice json.RawMessage   `json:"tool_choice"`
+		}
+		if err := json.Unmarshal(b, &body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Tools) == 0 || string(body.ToolChoice) != want {
+			t.Errorf("%s: %d tools, tool_choice %s, want %s", api, len(body.Tools), body.ToolChoice, want)
+		}
+	}
+}
+
 // The wire, end to end: a correct answer the server streamed is in the next
 // request as it was sent, a wrong one is replaced by the correct one, and
 // --verify changes scoring, never bytes.

@@ -146,7 +146,9 @@ root.
   `--replay-token-scale` reproduces everything but the model's output.
 
 What it gives up: tool calls and results are sent as plain text messages of the
-same size, `tool_choice` is `none` (a tool call would replace the answer), and on
+same size, a tool call the model makes counts as no answer (`tool_choice` is `auto`,
+because a server may leave the tools out of the prompt under `none`; vLLM needs
+`--enable-auto-tool-choice` and `--tool-call-parser` for it), and on
 the Anthropic format the model's thinking is not sent back.
 
 The correctness ratio is a measurement, not a pass mark. How well a model follows
